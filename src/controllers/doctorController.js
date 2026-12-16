@@ -79,8 +79,7 @@ exports.doctorLogin = async (req, res) => {
                 id: doctor._id,
                 first_name: doctor.first_name,
                 last_name: doctor.last_name,
-                email: doctor.email,
-                last_login : doctor.last_login
+                email: doctor.email
             }
         });
 
@@ -123,7 +122,7 @@ exports.getDoctorProfile = async (req, res) => {
     try {
 
         const doctor = await Doctor.findById(req.user.id)
-            .select("-password");
+            .select("-password -last_login");
 
         if (!doctor) {
             return res.status(404).json({
@@ -147,7 +146,7 @@ exports.getDoctorProfile = async (req, res) => {
 exports.getActiveDoctors = async (req, res) => {
     try {
         const doctors = await Doctor.find({ status: "active" })
-            .select("-password")
+            .select("-password -last_login")
             .sort({ createdAt: -1 });
 
         res.status(200).json({
@@ -275,10 +274,14 @@ exports.updateDoctorProfile = async (req, res) => {
 
         await doctor.save();
 
+        const updatedDoctor = doctor.toObject();
+        delete updatedDoctor.password;
+        delete updatedDoctor.last_login;
+
         return res.status(200).json({
             success: true,
             message: "Profile updated successfully",
-            doctor
+            doctor: updatedDoctor
         });
 
     } catch (error) {

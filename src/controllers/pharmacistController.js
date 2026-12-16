@@ -86,7 +86,7 @@ exports.getPharmacistProfile = async (req, res) => {
     try {
 
         const pharmacist = await Pharmacist.findById(req.user.id)
-            .select("-password");
+            .select("-password -last_login");
 
         if (!pharmacist) {
             return res.status(404).json({
@@ -203,6 +203,7 @@ exports.updatePharmacistProfile = async (req, res) => {
 
         const updatedPharmacist = pharmacist.toObject();
         delete updatedPharmacist.password;
+        delete updatedPharmacist.last_login;
 
         res.status(200).json({
             message: "Profile updated successfully",

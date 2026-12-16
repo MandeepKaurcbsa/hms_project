@@ -5,10 +5,10 @@ const User = require("../models/userModel");
 const Prescription = require("../models/prescriptionModel");
 const { sendAppointmentConfirmedEmail, sendAppointmentRejectedEmail, sendDoctorPaymentReceivedEmail } = require("../services/emailService");
 
-// Helper to parse follow-up scheduled date and time into a precise Date object
-const getFollowUpScheduledDateTime = (appt) => {
-    if (!appt || !appt.follow_up_date) return null;
-    const timeStr = String(appt.follow_up_time || appt.appointment_time || "10:00").trim();
+// Shared helper to parse a date field (Date or YYYY-MM-DD string) + time string into a local Date
+const getScheduledDateTimeFromFields = (dateVal, timeVal) => {
+    if (!dateVal) return null;
+    const timeStr = String(timeVal || "10:00").trim();
     let hours = 0;
     let minutes = 0;
 
@@ -26,19 +26,32 @@ const getFollowUpScheduledDateTime = (appt) => {
         minutes = parts[1] || 0;
     }
 
-    const d = new Date(appt.follow_up_date);
     let year, month, date;
-    if (typeof appt.follow_up_date === 'string' && appt.follow_up_date.includes('-')) {
-        const dateParts = appt.follow_up_date.split('T')[0].split('-').map(Number);
+    if (typeof dateVal === 'string' && /^\d{4}-\d{2}-\d{2}/.test(dateVal.trim())) {
+        const dateParts = dateVal.trim().split('T')[0].split('-').map(Number);
         year = dateParts[0];
         month = dateParts[1] - 1;
         date = dateParts[2];
     } else {
-        year = d.getFullYear();
-        month = d.getMonth();
-        date = d.getDate();
+        const d = new Date(dateVal);
+        if (isNaN(d.getTime())) return null;
+        year = d.getUTCFullYear();
+        month = d.getUTCMonth();
+        date = d.getUTCDate();
     }
     return new Date(year, month, date, hours, minutes, 0, 0);
+};
+
+// Helper to parse primary appointment slotted date and time
+const getAppointmentScheduledDateTime = (appt) => {
+    if (!appt || !appt.appointment_date) return null;
+    return getScheduledDateTimeFromFields(appt.appointment_date, appt.appointment_time || "10:00");
+};
+
+// Helper to parse follow-up scheduled date and time into a precise Date object
+const getFollowUpScheduledDateTime = (appt) => {
+    if (!appt || !appt.follow_up_date) return null;
+    return getScheduledDateTimeFromFields(appt.follow_up_date, appt.follow_up_time || appt.appointment_time || "10:00");
 };
 
 const parseTimeToHoursMinutes = (timeStr) => {
@@ -384,6 +397,51 @@ const checkAndExpireAppointments = async (appointments) => {
                         await appt.save().catch(() => {});
                     }
                 }
+            }
+        }
+
+        // ── 3. Real-time offline meet time tracking (primary & follow-up) ──
+        if (appt.consult_mode === "offline") {
+            let offlineModified = false;
+
+            // Primary offline consultation: start time begins at slotted time once reached
+            const slottedPrimary = getAppointmentScheduledDateTime(appt);
+            if (appt.status === "confirmed" && appt.payment_status === "paid" && slottedPrimary && now >= slottedPrimary && !appt.meet_time_start) {
+                appt.meet_time_start = slottedPrimary;
+                offlineModified = true;
+            }
+            if (appt.status === "completed") {
+                if (slottedPrimary && !appt.meet_time_start) {
+                    appt.meet_time_start = slottedPrimary;
+                    offlineModified = true;
+                }
+                if (appt.meet_time_start && appt.meet_time_end && appt.meet_time == null) {
+                    const durMs = Math.max(0, new Date(appt.meet_time_end) - new Date(appt.meet_time_start));
+                    appt.meet_time = Math.max(1, Math.round(durMs / 60000));
+                    offlineModified = true;
+                }
+            }
+
+            // Offline follow-up consultation: start time begins at slotted follow-up time once reached
+            const slottedFU = getFollowUpScheduledDateTime(appt);
+            if (appt.follow_up_status === "accepted" && slottedFU && now >= slottedFU && !appt.follow_up_meet_time_start) {
+                appt.follow_up_meet_time_start = slottedFU;
+                offlineModified = true;
+            }
+            if (appt.follow_up_status === "completed") {
+                if (slottedFU && !appt.follow_up_meet_time_start) {
+                    appt.follow_up_meet_time_start = slottedFU;
+                    offlineModified = true;
+                }
+                if (appt.follow_up_meet_time_start && appt.follow_up_meet_time_end && appt.follow_up_meet_time == null) {
+                    const fuDurMs = Math.max(0, new Date(appt.follow_up_meet_time_end) - new Date(appt.follow_up_meet_time_start));
+                    appt.follow_up_meet_time = Math.max(1, Math.round(fuDurMs / 60000));
+                    offlineModified = true;
+                }
+            }
+
+            if (offlineModified) {
+                await appt.save().catch(() => {});
             }
         }
     }
@@ -754,12 +812,18 @@ exports.completeAppointment = async (req, res) => {
         }
 
         appointment.status = "completed";
-        if (!appointment.meet_time_end) {
-            appointment.meet_time_end = new Date();
+        const endTime = appointment.meet_time_end || new Date();
+        appointment.meet_time_end = endTime;
+
+        if (appointment.consult_mode === "offline") {
+            const slottedStart = getAppointmentScheduledDateTime(appointment);
+            appointment.meet_time_start = slottedStart || appointment.meet_time_start || endTime;
+        } else if (!appointment.meet_time_start) {
+            appointment.meet_time_start = endTime;
         }
-        if (appointment.meet_time_start && appointment.meet_time_end) {
-            appointment.meet_time = Math.max(1, Math.round((new Date(appointment.meet_time_end) - new Date(appointment.meet_time_start)) / 60000));
-        }
+
+        const durationMs = Math.max(0, new Date(appointment.meet_time_end) - new Date(appointment.meet_time_start));
+        appointment.meet_time = Math.max(1, Math.round(durationMs / 60000));
 
         await appointment.save();
 
@@ -867,12 +931,11 @@ exports.completeAppointmentOnCall = async (req, res) => {
         if (!appointment.meet_time_end) {
             appointment.meet_time_end = new Date();
         }
-        if (appointment.meet_time_start && appointment.meet_time_end) {
-            const durationMs = new Date(appointment.meet_time_end) - new Date(appointment.meet_time_start);
-            appointment.meet_time = Math.max(1, Math.round(durationMs / 60000));
-        } else {
-            appointment.meet_time = 1;
+        if (!appointment.meet_time_start) {
+            appointment.meet_time_start = appointment.meet_time_end;
         }
+        const durationMs = new Date(appointment.meet_time_end) - new Date(appointment.meet_time_start);
+        appointment.meet_time = Math.max(1, Math.round(durationMs / 60000));
         await appointment.save();
 
         res.status(200).json({
@@ -2077,8 +2140,20 @@ exports.doctorCompleteFollowUp = async (req, res) => {
         }
 
         appointment.follow_up_status = "completed";
-        if (!appointment.follow_up_completed_at) appointment.follow_up_completed_at = new Date();
-        if (!appointment.follow_up_meet_time_end) appointment.follow_up_meet_time_end = new Date();
+        const fuEndTime = appointment.follow_up_meet_time_end || new Date();
+        appointment.follow_up_meet_time_end = fuEndTime;
+        if (!appointment.follow_up_completed_at) appointment.follow_up_completed_at = fuEndTime;
+
+        if (appointment.consult_mode === "offline") {
+            const fuSlottedStart = getFollowUpScheduledDateTime(appointment);
+            appointment.follow_up_meet_time_start = fuSlottedStart || appointment.follow_up_meet_time_start || fuEndTime;
+        } else if (!appointment.follow_up_meet_time_start) {
+            appointment.follow_up_meet_time_start = fuEndTime;
+        }
+
+        const fuDurationMs = Math.max(0, new Date(appointment.follow_up_meet_time_end) - new Date(appointment.follow_up_meet_time_start));
+        appointment.follow_up_meet_time = Math.max(1, Math.round(fuDurationMs / 60000));
+
         if (!appointment.follow_up_prescription_status || appointment.follow_up_prescription_status === "none") {
             appointment.follow_up_prescription_status = "pending";
         }

@@ -27,6 +27,19 @@ const {
 const authMiddleware = require("../middleware/authMiddleware");
 const userOnly = require("../middleware/userMiddleware");
 const adminOnly = require("../middleware/adminMiddleware");
+const upload = require("../middleware/uploadMiddleware");
+
+const profileUploadMiddleware = (req, res, next) => {
+    if (req.headers['content-type'] && req.headers['content-type'].includes('application/json')) {
+        return next();
+    }
+    upload.single("profile_img")(req, res, (err) => {
+        if (err) {
+            return res.status(400).json({ message: err.message });
+        }
+        next();
+    });
+};
 
 //register user
 router.post("/register", registerUser);
@@ -49,7 +62,7 @@ router.get("/all", authMiddleware, adminOnly, getAllUsers);
 router.get("/all-with-patients", authMiddleware, adminOnly, getAllUsersWithPatients);
 
 //update a users profile
-router.put("/update", authMiddleware, userOnly, updateUser);
+router.put("/update", authMiddleware, userOnly, profileUploadMiddleware, updateUser);
 
 //inactivates the user profile by admin(soft delete)
 router.put("/inactivate/:id", authMiddleware, adminOnly, inactivateUser);

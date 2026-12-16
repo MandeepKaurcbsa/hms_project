@@ -271,6 +271,11 @@ const appointmentSchema = new mongoose.Schema({
         type: Date,
         default: null
     },
+    follow_up_meet_time: {
+        type: Number,
+        default: null,
+        min: 0
+    },
     follow_up_prescription_status: {
         type: String,
         enum: ["none", "pending", "skipped", "added"],

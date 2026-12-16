@@ -44,4 +44,20 @@ router.delete(
     wishlistController.clearWishlist
 );
 
+// Toggle doctor in wishlist (Add/Remove)
+router.post(
+    "/doctor/toggle",
+    authMiddleware,
+    userOnly,
+    wishlistController.toggleDoctorWishlistItem
+);
+
+// Remove doctor from wishlist
+router.delete(
+    "/doctor/remove/:doctor_id",
+    authMiddleware,
+    userOnly,
+    wishlistController.removeDoctorFromWishlist
+);
+
 module.exports = router;

@@ -6,6 +6,7 @@ const OTP = require("../models/otpModel");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const nodemailer = require("nodemailer");
+const cloudinary = require("../config/cloudinary");
 
 //register user
 exports.registerUser = async (req, res) => {
@@ -105,8 +106,7 @@ exports.loginUser = async (req, res) => {
                 id: user._id,
                 first_name: user.first_name,
                 last_name: user.last_name,
-                email: user.email,
-                last_login: user.last_login
+                email: user.email
             }
         });
 
@@ -139,7 +139,7 @@ exports.getSingleUser = async (req, res) => {
 //get user profile (logged in user can view their profile)
 exports.getUserProfile = async (req, res) => {
     try {
-        const user = await User.findById(req.user.id).select("-password");
+        const user = await User.findById(req.user.id).select("-password -last_login");
 
         if (!user) {
             return res.status(400).json({
@@ -221,20 +221,34 @@ exports.updateUser = async (req, res) => {
             profile_img
         } = req.body;
 
+        const updateFields = {};
+        if (first_name !== undefined) updateFields.first_name = first_name;
+        if (last_name !== undefined) updateFields.last_name = last_name;
+        if (address !== undefined) updateFields.address = address;
+
+        if (req.file) {
+            const b64 = Buffer.from(req.file.buffer).toString("base64");
+            const dataURI = "data:" + req.file.mimetype + ";base64," + b64;
+            try {
+                const result = await cloudinary.uploader.upload(dataURI, { folder: "medipulse/users" });
+                updateFields.profile_img = result.secure_url;
+            } catch (imgErr) {
+                console.error("Cloudinary user profile_img upload error:", imgErr.message);
+                updateFields.profile_img = dataURI;
+            }
+        } else if (profile_img !== undefined) {
+            updateFields.profile_img = profile_img;
+        }
+
         const updatedUser = await User.findByIdAndUpdate(
             //user.id tells about the user id which has logged in
             req.user.id,
-            {
-                first_name,
-                last_name,
-                address,
-                profile_img
-            },
+            updateFields,
             {
                 new: true,
                 runValidators: true
             }
-        ).select("-password");
+        ).select("-password -last_login");
 
         if (!updatedUser) {
             return res.status(400).json({

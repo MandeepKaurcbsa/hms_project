@@ -13,6 +13,18 @@ const wishlistItemSchema = new mongoose.Schema({
     }
 }, { _id: false });
 
+const wishlistDoctorItemSchema = new mongoose.Schema({
+    doctor_id: {
+        type: String,
+        ref: "Doctor",
+        required: true
+    },
+    added_at: {
+        type: Date,
+        default: Date.now
+    }
+}, { _id: false });
+
 const wishlistSchema = new mongoose.Schema({
     _id: {
         type: String
@@ -23,7 +35,8 @@ const wishlistSchema = new mongoose.Schema({
         required: true,
         unique: true
     },
-    items: [wishlistItemSchema]
+    items: [wishlistItemSchema],
+    doctors: [wishlistDoctorItemSchema]
 }, {
     timestamps: true
 });
