@@ -1,17 +1,139 @@
+const https = require('https');
 const nodemailer = require('nodemailer');
-
-const transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port: process.env.SMTP_PORT,
-    secure: false,
-    auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS
-    }
-});
 
 const BRAND_COLOR = '#14b8a6';
 const BRAND_NAME = 'MediPulse';
+
+function createSmtpTransporter() {
+    const port = Number(process.env.SMTP_PORT) || 587;
+    return nodemailer.createTransport({
+        host: process.env.SMTP_HOST,
+        port,
+        secure: port === 465,
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 15000,
+        auth: {
+            user: process.env.SMTP_USER,
+            pass: process.env.SMTP_PASS
+        }
+    });
+}
+
+function sendViaBrevoHttp({ fromEmail, fromName, to, subject, html, text }) {
+    return new Promise((resolve, reject) => {
+        const apiKey = process.env.BREVO_API_KEY;
+        if (!apiKey) {
+            return reject(new Error('BREVO_API_KEY is not configured'));
+        }
+        const payload = JSON.stringify({
+            sender: { name: fromName, email: fromEmail },
+            to: [{ email: to }],
+            subject,
+            htmlContent: html,
+            ...(text ? { textContent: text } : {})
+        });
+
+        const req = https.request(
+            {
+                hostname: 'api.brevo.com',
+                path: '/v3/smtp/email',
+                method: 'POST',
+                timeout: 12000,
+                headers: {
+                    'accept': 'application/json',
+                    'content-type': 'application/json',
+                    'api-key': apiKey,
+                    'content-length': Buffer.byteLength(payload)
+                }
+            },
+            (res) => {
+                let raw = '';
+                res.on('data', (chunk) => { raw += chunk; });
+                res.on('end', () => {
+                    if (res.statusCode >= 200 && res.statusCode < 300) {
+                        resolve(raw ? JSON.parse(raw) : { ok: true });
+                    } else {
+                        let detail = raw;
+                        try {
+                            const parsed = JSON.parse(raw);
+                            detail = parsed.message || parsed.code || raw;
+                        } catch { /* keep raw */ }
+                        reject(new Error(`Brevo API (${res.statusCode}): ${detail}`));
+                    }
+                });
+            }
+        );
+
+        req.on('timeout', () => {
+            req.destroy(new Error('Brevo API request timed out'));
+        });
+        req.on('error', reject);
+        req.write(payload);
+        req.end();
+    });
+}
+
+/**
+ * Sends email via Brevo HTTPS API (port 443, Render-safe) first when BREVO_API_KEY is set,
+ * with Nodemailer SMTP fallback.
+ */
+async function sendEmail({ to, subject, html, text }) {
+    const fromEmail = process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER;
+    if (!fromEmail) {
+        throw new Error('SMTP_FROM_EMAIL is not configured');
+    }
+
+    if (process.env.BREVO_API_KEY) {
+        try {
+            return await sendViaBrevoHttp({
+                fromEmail,
+                fromName: BRAND_NAME,
+                to,
+                subject,
+                html,
+                text
+            });
+        } catch (brevoErr) {
+            console.error('[Email] Brevo HTTP API failed:', brevoErr.message);
+            if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
+                throw brevoErr;
+            }
+        }
+    }
+
+    const transporter = createSmtpTransporter();
+    return transporter.sendMail({
+        from: `${BRAND_NAME} <${fromEmail}>`,
+        to,
+        subject,
+        ...(text ? { text } : {}),
+        html
+    });
+}
+
+/**
+ * Sends a 6-digit email verification OTP via Brevo HTTPS / SMTP.
+ */
+async function sendVerificationOtpEmail({ to, otp }) {
+    const body = `
+<h2 style="margin-top:0;color:#1a202c;font-size:20px;">Verify your email address</h2>
+<p style="font-size:16px;color:#4a5568;line-height:1.6;">Hello,</p>
+<p style="font-size:16px;color:#4a5568;line-height:1.6;">Thank you for registering with MediPulse. Please use the verification code below to complete your sign-up process:</p>
+
+<div style="background-color:#f0fdfa;border:2px dashed #14b8a6;border-radius:8px;padding:20px;text-align:center;margin:30px 0;">
+    <span style="font-size:32px;font-weight:bold;letter-spacing:4px;color:#14b8a6;">${otp}</span>
+</div>
+
+<p style="font-size:14px;color:#718096;margin-bottom:0;">This code will expire in <strong>5 minutes</strong>. If you did not request this code, please ignore this email.</p>`;
+
+    await sendEmail({
+        to,
+        subject: 'Your MediPulse Verification Code',
+        text: `Your verification code is: ${otp}. It will expire in 5 minutes.`,
+        html: baseLayout(body)
+    });
+}
 
 function baseLayout(body) {
     return `
@@ -70,8 +192,7 @@ async function sendAppointmentConfirmedEmail({ to, userName, doctorName, appoint
   Thank you for trusting <strong style="color:${BRAND_COLOR};">${BRAND_NAME}</strong> with your health.
 </p>`;
 
-    await transporter.sendMail({
-        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+    await sendEmail({
         to,
         subject: `✅ Appointment Confirmed — Please Complete Payment | ${BRAND_NAME}`,
         html: baseLayout(body)
@@ -113,8 +234,7 @@ async function sendAppointmentPaymentSuccessEmail({ to, userName, doctorName, ap
   Stay healthy! — <strong style="color:${BRAND_COLOR};">${BRAND_NAME} Team</strong>
 </p>`;
 
-    await transporter.sendMail({
-        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+    await sendEmail({
         to,
         subject: `💳 Payment Confirmed — Your Appointment is Booked | ${BRAND_NAME}`,
         html: baseLayout(body)
@@ -161,8 +281,7 @@ async function sendAppointmentRejectedEmail({ to, userName, doctorName, appointm
   Best regards, — <strong style="color:${BRAND_COLOR};">${BRAND_NAME} Team</strong>
 </p>`;
 
-    await transporter.sendMail({
-        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+    await sendEmail({
         to,
         subject: `❌ Appointment Declined | ${BRAND_NAME}`,
         html: baseLayout(body)
@@ -204,8 +323,7 @@ async function sendDeliveryOtpEmail({ to, userName, orderId, otp, estimatedMinut
   Thank you for choosing <strong style="color:${BRAND_COLOR};">${BRAND_NAME}</strong>. If you did not place this order, please contact our support immediately.
 </p>`;
 
-    await transporter.sendMail({
-        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+    await sendEmail({
         to,
         subject: `🚚 Out for Delivery! Your Delivery OTP is ${otp} | ${BRAND_NAME}`,
         html: baseLayout(body)
@@ -246,8 +364,7 @@ async function sendDoctorPaymentReceivedEmail({ to, doctorName, patientName, app
   Best regards, — <strong style="color:${BRAND_COLOR};">${BRAND_NAME} Team</strong>
 </p>`;
 
-    await transporter.sendMail({
-        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+    await sendEmail({
         to,
         subject: `💳 Payment Received — Appointment #${appointmentId} | ${BRAND_NAME}`,
         html: baseLayout(body)
@@ -289,8 +406,7 @@ async function sendAppointmentRefundEmail({ to, userName, doctorName, appointmen
   Best regards, — <strong style="color:${BRAND_COLOR};">${BRAND_NAME} Team</strong>
 </p>`;
 
-    await transporter.sendMail({
-        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+    await sendEmail({
         to,
         subject: `💰 100% Refund Processed — Appointment #${appointmentId} | ${BRAND_NAME}`,
         html: baseLayout(body)
@@ -298,6 +414,8 @@ async function sendAppointmentRefundEmail({ to, userName, doctorName, appointmen
 }
 
 module.exports = {
+    sendEmail,
+    sendVerificationOtpEmail,
     sendAppointmentConfirmedEmail,
     sendAppointmentPaymentSuccessEmail,
     sendAppointmentRejectedEmail,
