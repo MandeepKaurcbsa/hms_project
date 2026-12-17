@@ -1,17 +1,98 @@
+const https = require('https');
 const nodemailer = require('nodemailer');
-
-const transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port: process.env.SMTP_PORT,
-    secure: false,
-    auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS
-    }
-});
 
 const BRAND_COLOR = '#14b8a6';
 const BRAND_NAME = 'MediPulse';
+
+function getSmtpTransporter() {
+    const port = Number(process.env.SMTP_PORT) || 587;
+    return nodemailer.createTransport({
+        host: process.env.SMTP_HOST,
+        port,
+        secure: port === 465,
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 15000,
+        auth: {
+            user: process.env.SMTP_USER,
+            pass: process.env.SMTP_PASS
+        }
+    });
+}
+
+function sendViaBrevoApi({ to, subject, text, html }) {
+    return new Promise((resolve, reject) => {
+        const fromEmail = process.env.SMTP_FROM_EMAIL;
+        if (!fromEmail) {
+            return reject(new Error('SMTP_FROM_EMAIL is not configured'));
+        }
+
+        const payload = JSON.stringify({
+            sender: { name: BRAND_NAME, email: fromEmail },
+            to: [{ email: to }],
+            subject,
+            htmlContent: html,
+            ...(text ? { textContent: text } : {})
+        });
+
+        const req = https.request(
+            {
+                hostname: 'api.brevo.com',
+                path: '/v3/smtp/email',
+                method: 'POST',
+                headers: {
+                    'api-key': process.env.BREVO_API_KEY,
+                    'content-type': 'application/json',
+                    'accept': 'application/json',
+                    'content-length': Buffer.byteLength(payload)
+                },
+                timeout: 15000
+            },
+            (res) => {
+                let data = '';
+                res.on('data', (chunk) => { data += chunk; });
+                res.on('end', () => {
+                    if (res.statusCode >= 200 && res.statusCode < 300) {
+                        return resolve(data ? JSON.parse(data) : { success: true });
+                    }
+                    let msg = data;
+                    try {
+                        const parsed = JSON.parse(data);
+                        msg = parsed.message || data;
+                    } catch (_) {}
+                    const err = new Error(`Brevo API (${res.statusCode}): ${msg}`);
+                    err.statusCode = res.statusCode;
+                    reject(err);
+                });
+            }
+        );
+
+        req.on('timeout', () => {
+            req.destroy(new Error('Brevo API request timeout'));
+        });
+        req.on('error', reject);
+        req.write(payload);
+        req.end();
+    });
+}
+
+/**
+ * Sends an email via Brevo HTTPS API (port 443, works on Render/cloud hosts)
+ * when BREVO_API_KEY is configured, otherwise falls back to SMTP.
+ */
+async function sendEmail({ to, subject, text, html }) {
+    if (process.env.BREVO_API_KEY) {
+        return sendViaBrevoApi({ to, subject, text, html });
+    }
+    const transporter = getSmtpTransporter();
+    return transporter.sendMail({
+        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+        to,
+        subject,
+        ...(text ? { text } : {}),
+        html
+    });
+}
 
 function baseLayout(body) {
     return `
@@ -70,8 +151,7 @@ async function sendAppointmentConfirmedEmail({ to, userName, doctorName, appoint
   Thank you for trusting <strong style="color:${BRAND_COLOR};">${BRAND_NAME}</strong> with your health.
 </p>`;
 
-    await transporter.sendMail({
-        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+    await sendEmail({
         to,
         subject: `✅ Appointment Confirmed — Please Complete Payment | ${BRAND_NAME}`,
         html: baseLayout(body)
@@ -113,8 +193,7 @@ async function sendAppointmentPaymentSuccessEmail({ to, userName, doctorName, ap
   Stay healthy! — <strong style="color:${BRAND_COLOR};">${BRAND_NAME} Team</strong>
 </p>`;
 
-    await transporter.sendMail({
-        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+    await sendEmail({
         to,
         subject: `💳 Payment Confirmed — Your Appointment is Booked | ${BRAND_NAME}`,
         html: baseLayout(body)
@@ -161,8 +240,7 @@ async function sendAppointmentRejectedEmail({ to, userName, doctorName, appointm
   Best regards, — <strong style="color:${BRAND_COLOR};">${BRAND_NAME} Team</strong>
 </p>`;
 
-    await transporter.sendMail({
-        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+    await sendEmail({
         to,
         subject: `❌ Appointment Declined | ${BRAND_NAME}`,
         html: baseLayout(body)
@@ -204,8 +282,7 @@ async function sendDeliveryOtpEmail({ to, userName, orderId, otp, estimatedMinut
   Thank you for choosing <strong style="color:${BRAND_COLOR};">${BRAND_NAME}</strong>. If you did not place this order, please contact our support immediately.
 </p>`;
 
-    await transporter.sendMail({
-        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+    await sendEmail({
         to,
         subject: `🚚 Out for Delivery! Your Delivery OTP is ${otp} | ${BRAND_NAME}`,
         html: baseLayout(body)
@@ -246,8 +323,7 @@ async function sendDoctorPaymentReceivedEmail({ to, doctorName, patientName, app
   Best regards, — <strong style="color:${BRAND_COLOR};">${BRAND_NAME} Team</strong>
 </p>`;
 
-    await transporter.sendMail({
-        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+    await sendEmail({
         to,
         subject: `💳 Payment Received — Appointment #${appointmentId} | ${BRAND_NAME}`,
         html: baseLayout(body)
@@ -289,8 +365,7 @@ async function sendAppointmentRefundEmail({ to, userName, doctorName, appointmen
   Best regards, — <strong style="color:${BRAND_COLOR};">${BRAND_NAME} Team</strong>
 </p>`;
 
-    await transporter.sendMail({
-        from: `${BRAND_NAME} <${process.env.SMTP_FROM_EMAIL}>`,
+    await sendEmail({
         to,
         subject: `💰 100% Refund Processed — Appointment #${appointmentId} | ${BRAND_NAME}`,
         html: baseLayout(body)
@@ -298,6 +373,7 @@ async function sendAppointmentRefundEmail({ to, userName, doctorName, appointmen
 }
 
 module.exports = {
+    sendEmail,
     sendAppointmentConfirmedEmail,
     sendAppointmentPaymentSuccessEmail,
     sendAppointmentRejectedEmail,

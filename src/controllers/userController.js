@@ -5,7 +5,7 @@ const User = require("../models/userModel");
 const OTP = require("../models/otpModel");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const nodemailer = require("nodemailer");
+const { sendEmail } = require("../services/emailService");
 const cloudinary = require("../config/cloudinary");
 
 //register user
@@ -359,6 +359,7 @@ exports.activateUser = async (req, res) => {
 
 // Send OTP
 exports.sendOtp = async (req, res) => {
+    let createdOtpId = null;
     try {
         const { email } = req.body;
 
@@ -370,25 +371,14 @@ exports.sendOtp = async (req, res) => {
         const otp = Math.floor(100000 + Math.random() * 900000).toString();
 
         // Save OTP to database
-        await OTP.create({
+        const otpRecord = await OTP.create({
             email,
             otp
         });
+        createdOtpId = otpRecord._id;
 
-        // Setup Nodemailer transport
-        const transporter = nodemailer.createTransport({
-            host: process.env.SMTP_HOST,
-            port: process.env.SMTP_PORT,
-            secure: false, // true for 465, false for other ports
-            auth: {
-                user: process.env.SMTP_USER,
-                pass: process.env.SMTP_PASS
-            }
-        });
-
-        // Send Email
-        await transporter.sendMail({
-            from: `MediPulse <${process.env.SMTP_FROM_EMAIL}>`,
+        // Send Email via Brevo HTTPS API (with SMTP fallback when BREVO_API_KEY is unset)
+        await sendEmail({
             to: email,
             subject: "Your MediPulse Verification Code",
             text: `Your verification code is: ${otp}. It will expire in 5 minutes.`,
@@ -417,8 +407,15 @@ exports.sendOtp = async (req, res) => {
 
         res.status(200).json({ message: "OTP sent successfully" });
     } catch (error) {
+        console.error("Send OTP Error:", error);
+        if (createdOtpId) {
+            await OTP.deleteOne({ _id: createdOtpId }).catch(() => {});
+        }
+        const isUnauthorizedIp = error.statusCode === 401 || error.responseCode === 525 || /unrecognised ip|unauthorized ip/i.test(error.message || "");
         res.status(500).json({
-            message: "Error sending OTP",
+            message: isUnauthorizedIp
+                ? "Brevo blocked the server IP address. Deactivate IP blocking for API keys in Brevo Security → Authorized IPs."
+                : "Error sending OTP",
             error: error.message
         });
     }
