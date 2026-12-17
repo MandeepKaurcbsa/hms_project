@@ -3,6 +3,7 @@ const Doctor = require("../models/doctorModel");
 const Patient = require("../models/patientModel");
 const User = require("../models/userModel");
 const Prescription = require("../models/prescriptionModel");
+const { WELCOME_COUPON_CODE, calculate10PercentDiscount, getUserCouponEligibility } = require("../services/couponService");
 const { sendAppointmentConfirmedEmail, sendAppointmentRejectedEmail, sendDoctorPaymentReceivedEmail } = require("../services/emailService");
 
 // Shared helper to parse a date field (Date or YYYY-MM-DD string) + time string into a local Date
@@ -460,7 +461,9 @@ exports.createAppointment = async (req, res) => {
             appointment_time,
             consult_mode,
             disease,
-            symptoms
+            symptoms,
+            apply_coupon,
+            coupon_code
         } = req.body;
 
         if (
@@ -508,7 +511,28 @@ exports.createAppointment = async (req, res) => {
                 message: "This time slot is already booked for this doctor. Please choose another time slot."
             });
         }
-            const appointment = await Appointment.create({
+
+        let finalFee = doctor.consult_fee;
+        let originalFee = doctor.consult_fee;
+        let appliedCouponCode = "";
+        let discountAmount = 0;
+
+        const wantsWelcomeCoupon =
+            apply_coupon === true || String(coupon_code || "").trim().toUpperCase() === WELCOME_COUPON_CODE;
+        if (wantsWelcomeCoupon) {
+            const eligibility = await getUserCouponEligibility(req.user.id);
+            if (!eligibility.firstAppointmentEligible) {
+                return res.status(400).json({
+                    message: "10% welcome discount is valid only on your first doctor appointment."
+                });
+            }
+            const calc = calculate10PercentDiscount(doctor.consult_fee);
+            finalFee = calc.finalAmount;
+            discountAmount = calc.discount;
+            appliedCouponCode = WELCOME_COUPON_CODE;
+        }
+
+        const appointment = await Appointment.create({
             user_id: req.user.id,
             patient_id,
             doctor_id,
@@ -517,11 +541,22 @@ exports.createAppointment = async (req, res) => {
             consult_mode,
             disease,
             symptoms,
-            consultation_fee: doctor.consult_fee
+            consultation_fee: finalFee,
+            original_fee: originalFee,
+            coupon_code: appliedCouponCode,
+            discount_amount: discountAmount
         });
 
+        if (appliedCouponCode) {
+            await User.findByIdAndUpdate(req.user.id, {
+                $set: { first_appointment_coupon_used: true }
+            });
+        }
+
         res.status(201).json({
-            message: "Appointment booked successfully",
+            message: appliedCouponCode
+                ? "Appointment booked with 10% first-appointment welcome discount!"
+                : "Appointment booked successfully",
             appointment
         });
 

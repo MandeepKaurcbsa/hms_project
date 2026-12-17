@@ -7,6 +7,7 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const nodemailer = require("nodemailer");
 const cloudinary = require("../config/cloudinary");
+const { getUserCouponEligibility } = require("../services/couponService");
 
 //register user
 exports.registerUser = async (req, res) => {
@@ -84,9 +85,15 @@ exports.loginUser = async (req, res) => {
             });
         }
 
-        // update last login
+        // update last login & record first login
+        const isFirstLogin = !user.last_login;
+        if (!user.first_login_at) {
+            user.first_login_at = new Date();
+        }
         user.last_login = new Date();
         await user.save();
+
+        const couponEligibility = await getUserCouponEligibility(user._id);
 
         //generates token 
         const token = jwt.sign(
@@ -102,6 +109,8 @@ exports.loginUser = async (req, res) => {
             success: true,
             message: "Login Successful",
             token,
+            is_first_login: isFirstLogin,
+            coupon_eligibility: couponEligibility,
             user: {
                 id: user._id,
                 first_name: user.first_name,

@@ -7,6 +7,13 @@ const DeliveryBoy = require('../models/deliveryBoyModel');
 const Appointment = require('../models/appointModel');
 const User = require('../models/userModel');
 const Doctor = require('../models/doctorModel');
+const { findOrderItemIndex, enrichOrdersForUser } = require('../services/orderEnrichmentService');
+const {
+    WELCOME_COUPON_CODE,
+    calculate10PercentDiscount,
+    getUserCouponEligibility
+} = require('../services/couponService');
+const reviewController = require('./reviewController');
 const {
     sendAppointmentPaymentSuccessEmail,
     sendDoctorPaymentReceivedEmail,
@@ -18,14 +25,64 @@ const razorpayInstance = new Razorpay({
     key_secret: process.env.RAZORPAY_SECRET
 });
 
+exports.getCouponEligibility = async (req, res) => {
+    try {
+        const eligibility = await getUserCouponEligibility(req.user.id);
+        res.status(200).json({ success: true, ...eligibility });
+    } catch (error) {
+        console.error('Error checking coupon eligibility:', error);
+        res.status(500).json({ success: false, message: 'Server error', error: error.message });
+    }
+};
+
 exports.createOrder = async (req, res) => {
     try {
-        const { amount } = req.body;
-        if (!amount) {
+        const { amount, appointment_id, apply_coupon, coupon_code } = req.body;
+        const wantsCoupon = apply_coupon === true || String(coupon_code || '').trim().toUpperCase() === WELCOME_COUPON_CODE;
+        let payableAmount = Number(amount || 0);
+
+        if (appointment_id) {
+            const appointment = await Appointment.findById(appointment_id);
+            if (!appointment) {
+                return res.status(404).json({ success: false, message: 'Appointment not found' });
+            }
+            payableAmount = Number(appointment.consultation_fee || 0);
+            if (wantsCoupon && !appointment.coupon_code) {
+                const user = await User.findById(req.user.id).select('first_appointment_coupon_used').lean();
+                const otherAppts = await Appointment.countDocuments({
+                    user_id: String(req.user.id),
+                    _id: { $ne: appointment._id },
+                    status: { $nin: ['cancelled', 'rejected'] }
+                });
+                if (!user?.first_appointment_coupon_used && otherAppts === 0) {
+                    payableAmount = calculate10PercentDiscount(appointment.consultation_fee).finalAmount;
+                } else {
+                    return res.status(400).json({ success: false, message: '10% welcome coupon is valid only on your first appointment' });
+                }
+            }
+        } else if (wantsCoupon) {
+            const eligibility = await getUserCouponEligibility(req.user.id);
+            if (!eligibility.firstOrderEligible) {
+                return res.status(400).json({ success: false, message: '10% welcome coupon is valid only on your first order' });
+            }
+            const cart = await Cart.findOne({ user_id: req.user.id });
+            if (cart && cart.items.length > 0) {
+                let itemsSubtotal = 0;
+                for (const cartItem of cart.items) {
+                    const medicine = await Medicine.findById(cartItem.medicine_id);
+                    const price = medicine ? medicine.price : cartItem.price_at_added;
+                    itemsSubtotal += price * cartItem.quantity;
+                }
+                const { discount } = calculate10PercentDiscount(itemsSubtotal);
+                payableAmount = Number((itemsSubtotal + 9 - discount).toFixed(2));
+            }
+        }
+
+        if (!payableAmount || payableAmount <= 0) {
             return res.status(400).json({ success: false, message: 'Amount is required' });
         }
         const options = {
-            amount: Math.round(amount * 100), // paise
+            amount: Math.round(payableAmount * 100), // paise
             currency: 'INR',
             receipt: 'receipt_order_' + Date.now()
         };
@@ -33,7 +90,7 @@ exports.createOrder = async (req, res) => {
         if (!order) {
             return res.status(500).json({ success: false, message: 'Failed to create order' });
         }
-        res.status(200).json({ success: true, order });
+        res.status(200).json({ success: true, order, payableAmount });
     } catch (error) {
         console.error('Error creating order:', error);
         res.status(500).json({ success: false, message: 'Server error', error: error.message });
@@ -42,7 +99,7 @@ exports.createOrder = async (req, res) => {
 
 exports.verifyPayment = async (req, res) => {
     try {
-        const { razorpay_order_id, razorpay_payment_id, razorpay_signature, delivery_address } = req.body;
+        const { razorpay_order_id, razorpay_payment_id, razorpay_signature, delivery_address, apply_coupon, coupon_code } = req.body;
 
         const sign = razorpay_order_id + '|' + razorpay_payment_id;
         const expectedSign = crypto
@@ -80,7 +137,12 @@ exports.verifyPayment = async (req, res) => {
                 medicine_image: image,
                 quantity: cartItem.quantity,
                 price,
-                subtotal
+                subtotal,
+                expiry_date: medicine ? medicine.expiry_date : null,
+                strength: medicine ? medicine.strength : '',
+                unit: medicine ? medicine.unit : '',
+                category: medicine ? medicine.category : '',
+                manufacturer: medicine ? medicine.manufacturer : ''
             });
 
             grand_total += subtotal;
@@ -89,6 +151,30 @@ exports.verifyPayment = async (req, res) => {
 
         // Auto-assign delivery boy
         const availableBoy = await DeliveryBoy.findOne({ status: 'available' });
+        const orderingUser = await User.findById(user_id).select('first_name last_name phone').lean();
+        const enrichedAddress = {
+            ...(delivery_address || {}),
+            phone: (delivery_address && delivery_address.phone) || (orderingUser ? orderingUser.phone || '' : ''),
+            recipient_name: (delivery_address && delivery_address.recipient_name) || (orderingUser ? `${orderingUser.first_name || ''} ${orderingUser.last_name || ''}`.trim() : '')
+        };
+
+        // Apply 10% welcome discount for user's first order if requested & eligible
+        const wantsWelcomeCoupon =
+            apply_coupon === true || String(coupon_code || '').trim().toUpperCase() === WELCOME_COUPON_CODE;
+        let appliedCouponCode = '';
+        let discountAmount = 0;
+        const originalGrandTotal = Number((grand_total + 9).toFixed(2));
+        let finalGrandTotal = originalGrandTotal;
+
+        if (wantsWelcomeCoupon) {
+            const eligibility = await getUserCouponEligibility(user_id);
+            if (!eligibility.firstOrderEligible) {
+                return res.status(400).json({ success: false, message: '10% welcome coupon is valid only on your first order' });
+            }
+            discountAmount = calculate10PercentDiscount(grand_total).discount;
+            appliedCouponCode = WELCOME_COUPON_CODE;
+            finalGrandTotal = Number((originalGrandTotal - discountAmount).toFixed(2));
+        }
 
         const newOrder = new Order({
             user_id,
@@ -100,11 +186,18 @@ exports.verifyPayment = async (req, res) => {
             items: orderItems,
             total_items: orderItems.length,
             total_quantity,
-            grand_total: grand_total + 9,
+            coupon_code: appliedCouponCode,
+            discount_amount: discountAmount,
+            original_grand_total: originalGrandTotal,
+            grand_total: finalGrandTotal,
             status: 'paid',
-            delivery_address: delivery_address || {}
+            delivery_address: enrichedAddress
         });
         await newOrder.save();
+
+        if (appliedCouponCode) {
+            await User.findByIdAndUpdate(user_id, { $set: { first_order_coupon_used: true } });
+        }
 
         if (availableBoy) {
             availableBoy.status = 'busy';
@@ -115,7 +208,7 @@ exports.verifyPayment = async (req, res) => {
         cart.items = [];
         await cart.save();
 
-        res.status(200).json({ success: true, message: 'Payment verified and order placed successfully' });
+        res.status(200).json({ success: true, message: 'Payment verified and order placed successfully', order: newOrder });
     } catch (error) {
         console.error('Error verifying payment:', error);
         res.status(500).json({ success: false, message: 'Server error', error: error.message });
@@ -124,7 +217,7 @@ exports.verifyPayment = async (req, res) => {
 
 exports.placeCodOrder = async (req, res) => {
     try {
-        const { delivery_address } = req.body;
+        const { delivery_address, apply_coupon, coupon_code } = req.body;
         const user_id = req.user.id;
 
         const cart = await Cart.findOne({ user_id });
@@ -149,7 +242,12 @@ exports.placeCodOrder = async (req, res) => {
                 medicine_image: image,
                 quantity: cartItem.quantity,
                 price,
-                subtotal
+                subtotal,
+                expiry_date: medicine ? medicine.expiry_date : null,
+                strength: medicine ? medicine.strength : '',
+                unit: medicine ? medicine.unit : '',
+                category: medicine ? medicine.category : '',
+                manufacturer: medicine ? medicine.manufacturer : ''
             });
 
             grand_total += subtotal;
@@ -157,6 +255,30 @@ exports.placeCodOrder = async (req, res) => {
         }
 
         const availableBoy = await DeliveryBoy.findOne({ status: 'available' });
+        const orderingUser = await User.findById(user_id).select('first_name last_name phone').lean();
+        const enrichedAddress = {
+            ...(delivery_address || {}),
+            phone: (delivery_address && delivery_address.phone) || (orderingUser ? orderingUser.phone || '' : ''),
+            recipient_name: (delivery_address && delivery_address.recipient_name) || (orderingUser ? `${orderingUser.first_name || ''} ${orderingUser.last_name || ''}`.trim() : '')
+        };
+
+        // Apply 10% welcome discount for user's first COD order if requested & eligible
+        const wantsWelcomeCoupon =
+            apply_coupon === true || String(coupon_code || '').trim().toUpperCase() === WELCOME_COUPON_CODE;
+        let appliedCouponCode = '';
+        let discountAmount = 0;
+        const originalGrandTotal = Number((grand_total + 9).toFixed(2));
+        let finalGrandTotal = originalGrandTotal;
+
+        if (wantsWelcomeCoupon) {
+            const eligibility = await getUserCouponEligibility(user_id);
+            if (!eligibility.firstOrderEligible) {
+                return res.status(400).json({ success: false, message: '10% welcome coupon is valid only on your first order' });
+            }
+            discountAmount = calculate10PercentDiscount(grand_total).discount;
+            appliedCouponCode = WELCOME_COUPON_CODE;
+            finalGrandTotal = Number((originalGrandTotal - discountAmount).toFixed(2));
+        }
 
         const newOrder = new Order({
             user_id,
@@ -168,11 +290,18 @@ exports.placeCodOrder = async (req, res) => {
             items: orderItems,
             total_items: orderItems.length,
             total_quantity,
-            grand_total: grand_total + 9,
+            coupon_code: appliedCouponCode,
+            discount_amount: discountAmount,
+            original_grand_total: originalGrandTotal,
+            grand_total: finalGrandTotal,
             status: 'processing',
-            delivery_address: delivery_address || {}
+            delivery_address: enrichedAddress
         });
         await newOrder.save();
+
+        if (appliedCouponCode) {
+            await User.findByIdAndUpdate(user_id, { $set: { first_order_coupon_used: true } });
+        }
 
         if (availableBoy) {
             availableBoy.status = 'busy';
@@ -193,7 +322,8 @@ exports.getMyOrders = async (req, res) => {
     try {
         const user_id = req.user.id;
         const orders = await Order.find({ user_id }).sort({ placed_at: -1 });
-        res.status(200).json({ success: true, orders });
+        const enrichedOrders = await enrichOrdersForUser(orders, user_id);
+        res.status(200).json({ success: true, orders: enrichedOrders });
     } catch (error) {
         console.error('Error fetching orders:', error);
         res.status(500).json({ success: false, message: 'Server error', error: error.message });
@@ -265,7 +395,7 @@ exports.updateOrderStatus = async (req, res) => {
 
 exports.verifyAppointmentPayment = async (req, res) => {
     try {
-        const { razorpay_order_id, razorpay_payment_id, razorpay_signature, appointment_id } = req.body;
+        const { razorpay_order_id, razorpay_payment_id, razorpay_signature, appointment_id, apply_coupon, coupon_code } = req.body;
 
         if (!appointment_id) {
             return res.status(400).json({ success: false, message: 'Appointment ID is required' });
@@ -285,6 +415,32 @@ exports.verifyAppointmentPayment = async (req, res) => {
         const appointment = await Appointment.findById(appointment_id);
         if (!appointment) {
             return res.status(404).json({ success: false, message: 'Appointment not found' });
+        }
+
+        const wantsWelcomeCoupon =
+            apply_coupon === true || String(coupon_code || '').trim().toUpperCase() === WELCOME_COUPON_CODE;
+        if (wantsWelcomeCoupon && !appointment.coupon_code) {
+            const payUser = await User.findById(appointment.user_id).select('first_appointment_coupon_used').lean();
+            const otherAppts = await Appointment.countDocuments({
+                user_id: String(appointment.user_id),
+                _id: { $ne: appointment._id },
+                status: { $nin: ['cancelled', 'rejected'] }
+            });
+            if (!payUser?.first_appointment_coupon_used && otherAppts === 0) {
+                const baseFee = appointment.original_fee > 0 ? appointment.original_fee : appointment.consultation_fee;
+                const calc = calculate10PercentDiscount(baseFee);
+                appointment.original_fee = baseFee;
+                appointment.discount_amount = calc.discount;
+                appointment.coupon_code = WELCOME_COUPON_CODE;
+                appointment.consultation_fee = calc.finalAmount;
+                await User.findByIdAndUpdate(appointment.user_id, {
+                    $set: { first_appointment_coupon_used: true }
+                });
+            }
+        } else if (appointment.coupon_code === WELCOME_COUPON_CODE) {
+            await User.findByIdAndUpdate(appointment.user_id, {
+                $set: { first_appointment_coupon_used: true }
+            });
         }
 
         appointment.payment_status = 'paid';
@@ -528,4 +684,89 @@ exports.processDoctorRefund = async (req, res) => {
         res.status(500).json({ success: false, message: 'Server error', error: error.message });
     }
 };
+
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+exports.submitOrderItemReview = reviewController.submitOrderReview;
+
+exports.requestOrderExchangeReturn = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { medicine_id, item_index, exchange_type, exchange_reason, condition_accepted } = req.body;
+
+        const normalizedType = exchange_type === 'return' ? 'return' : 'exchange';
+
+        const order = await Order.findById(id);
+        if (!order) {
+            return res.status(404).json({ success: false, message: 'Order not found' });
+        }
+
+        if (order.user_id !== req.user.id) {
+            return res.status(403).json({ success: false, message: 'Unauthorized to modify this order' });
+        }
+
+        if (order.status !== 'delivered') {
+            return res.status(400).json({
+                success: false,
+                message: 'Exchange/return option is available only after the product is delivered'
+            });
+        }
+
+        if (!condition_accepted) {
+            return res.status(400).json({
+                success: false,
+                message: 'Please accept that the product is in its real condition only'
+            });
+        }
+
+        const deliveredAt = new Date(
+            (order.tracking && order.tracking.delivered_at) || order.updatedAt || order.placed_at || order.createdAt || Date.now()
+        );
+        const closingDate = new Date(deliveredAt.getTime() + SEVEN_DAYS_MS);
+        const now = new Date();
+
+        if (now.getTime() > closingDate.getTime()) {
+            const closingStr = closingDate.toLocaleDateString('en-IN', {
+                day: 'numeric',
+                month: 'short',
+                year: 'numeric'
+            });
+            return res.status(400).json({
+                success: false,
+                message: `Exchange/return window closed on ${closingStr}`
+            });
+        }
+
+        const idx = findOrderItemIndex(order, medicine_id, item_index);
+        if (idx === -1) {
+            return res.status(404).json({ success: false, message: 'Order item not found' });
+        }
+
+        if (order.items[idx].exchange_status && order.items[idx].exchange_status !== 'none') {
+            return res.status(400).json({
+                success: false,
+                message: `${order.items[idx].exchange_type === 'return' ? 'Return' : 'Exchange'} request already submitted`
+            });
+        }
+
+        order.items[idx].exchange_status = 'requested';
+        order.items[idx].exchange_type = normalizedType;
+        order.items[idx].exchange_reason = typeof exchange_reason === 'string' ? exchange_reason.trim() : '';
+        order.items[idx].exchange_condition_accepted = true;
+        order.items[idx].exchange_requested_at = now;
+        order.markModified('items');
+        await order.save();
+        const [enrichedOrder] = await enrichOrdersForUser([order], req.user.id);
+
+        res.status(200).json({
+            success: true,
+            message: `${normalizedType === 'return' ? 'Return' : 'Exchange'} request submitted successfully`,
+            order: enrichedOrder || order
+        });
+    } catch (error) {
+        console.error('Error submitting exchange/return request:', error);
+        res.status(500).json({ success: false, message: 'Server error', error: error.message });
+    }
+};
+
 

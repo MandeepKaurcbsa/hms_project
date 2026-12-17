@@ -92,8 +92,16 @@ const appointmentSchema = new mongoose.Schema({
         enum: ["user", "pharmacist"],
         default: "user"
     },
-    // original fee before discount (used for pharmacist appointments)
+    // original fee before discount (used for pharmacist appointments or first-time coupons)
     original_fee: {
+        type: Number,
+        default: 0
+    },
+    coupon_code: {
+        type: String,
+        default: ""
+    },
+    discount_amount: {
         type: Number,
         default: 0
     },

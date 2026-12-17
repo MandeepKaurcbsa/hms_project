@@ -6,7 +6,23 @@ const orderItemSchema = new mongoose.Schema({
     medicine_image: { type: String, default: '' },
     quantity: { type: Number, required: true },
     price: { type: Number, required: true },
-    subtotal: { type: Number, required: true }
+    subtotal: { type: Number, required: true },
+    expiry_date: { type: Date, default: null },
+    strength: { type: String, default: '' },
+    unit: { type: String, default: '' },
+    category: { type: String, default: '' },
+    manufacturer: { type: String, default: '' },
+    rating: { type: Number, min: 1, max: 5, default: null },
+    review_comment: { type: String, default: '' },
+    reviewed_at: { type: Date, default: null },
+    delivery_rating: { type: Number, min: 1, max: 5, default: null },
+    delivery_experience: { type: String, enum: ['', 'Very Bad', 'Bad', 'Good', 'Great', 'Excellent'], default: '' },
+    delivery_rated_at: { type: Date, default: null },
+    exchange_status: { type: String, enum: ['none', 'requested', 'approved', 'rejected', 'completed'], default: 'none' },
+    exchange_type: { type: String, enum: ['', 'exchange', 'return'], default: '' },
+    exchange_reason: { type: String, default: '' },
+    exchange_condition_accepted: { type: Boolean, default: false },
+    exchange_requested_at: { type: Date, default: null }
 }, { _id: false });
 
 const orderSchema = new mongoose.Schema({
@@ -17,12 +33,17 @@ const orderSchema = new mongoose.Schema({
     items: [orderItemSchema],
     total_items: { type: Number, required: true },
     total_quantity: { type: Number, required: true },
+    coupon_code: { type: String, default: '' },
+    discount_amount: { type: Number, default: 0 },
+    original_grand_total: { type: Number, default: 0 },
     grand_total: { type: Number, required: true },
     delivery_address: {
         street: { type: String, default: '' },
         city: { type: String, default: '' },
         state: { type: String, default: '' },
-        zip_code: { type: String, default: '' }
+        zip_code: { type: String, default: '' },
+        phone: { type: String, default: '' },
+        recipient_name: { type: String, default: '' }
     },
     payment_mode: {
         type: String,

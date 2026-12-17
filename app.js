@@ -66,6 +66,12 @@ app.use("/api/payment", paymentRoutes);
 const deliveryRoutes = require("./src/routes/deliveryRoute");
 app.use("/delivery", deliveryRoutes);
 
+const reviewRoutes = require("./src/routes/reviewRoute");
+app.use("/review", reviewRoutes);
+
+const supportRoutes = require("./src/routes/supportRoute");
+app.use("/support", supportRoutes);
+
 //basic test route
 app.get("/", (req, res) => {
     res.send("Api is running...");

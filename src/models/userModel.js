@@ -48,6 +48,18 @@ const userSchema = new mongoose.Schema({
     last_login: {
         type: Date
     },
+    first_login_at: {
+        type: Date,
+        default: null
+    },
+    first_order_coupon_used: {
+        type: Boolean,
+        default: false
+    },
+    first_appointment_coupon_used: {
+        type: Boolean,
+        default: false
+    },
     address: {
         type: String
     },
