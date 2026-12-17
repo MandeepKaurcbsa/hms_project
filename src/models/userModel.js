@@ -60,6 +60,42 @@ const userSchema = new mongoose.Schema({
         type: Boolean,
         default: false
     },
+    referral_code: {
+        type: String,
+        unique: true,
+        sparse: true,
+        trim: true,
+        uppercase: true
+    },
+    referred_by_code: {
+        type: String,
+        default: ""
+    },
+    referred_by_user_id: {
+        type: String,
+        ref: "User",
+        default: null
+    },
+    referral_count: {
+        type: Number,
+        default: 0
+    },
+    referral_reward_coupons_available: {
+        type: Number,
+        default: 0
+    },
+    referral_reward_coupons_used: {
+        type: Number,
+        default: 0
+    },
+    referral_bonus_eligible: {
+        type: Boolean,
+        default: false
+    },
+    referral_bonus_used: {
+        type: Boolean,
+        default: false
+    },
     address: {
         type: String
     },

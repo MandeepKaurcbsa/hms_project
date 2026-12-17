@@ -10,15 +10,64 @@ const cloudinary = require("../config/cloudinary");
 const { getUserCouponEligibility } = require("../services/couponService");
 const { sendVerificationOtpEmail } = require("../services/emailService");
 
+function buildReferralCode(userId, firstName = "") {
+    const cleanName = String(firstName || "MP").replace(/[^A-Z0-9]/gi, "").toUpperCase().slice(0, 4) || "MEDI";
+    const cleanId = String(userId || "").replace(/[^A-Z0-9]/gi, "").toUpperCase().slice(-4) || "100";
+    const rand = Math.random().toString(36).substring(2, 5).toUpperCase();
+    return `${cleanName}${cleanId}${rand}`;
+}
+
+async function ensureUserReferralCode(user) {
+    if (!user) return "";
+    if (user.referral_code) return user.referral_code;
+    for (let attempt = 0; attempt < 5; attempt++) {
+        const candidate = buildReferralCode(user._id, user.first_name);
+        const exists = await User.exists({ referral_code: candidate });
+        if (!exists) {
+            user.referral_code = candidate;
+            await User.updateOne({ _id: user._id }, { $set: { referral_code: candidate } });
+            return candidate;
+        }
+    }
+    const fallback = `MEDI${Date.now().toString(36).toUpperCase().slice(-6)}`;
+    user.referral_code = fallback;
+    await User.updateOne({ _id: user._id }, { $set: { referral_code: fallback } });
+    return fallback;
+}
+
+async function linkReferralCodeToUser(newUser, rawReferralCode) {
+    const code = String(rawReferralCode || "").trim().toUpperCase();
+    if (!code || !newUser || newUser.referred_by_user_id) return false;
+    const referrer = await User.findOne({ referral_code: code });
+    if (!referrer || String(referrer._id) === String(newUser._id)) return false;
+
+    newUser.referred_by_code = referrer.referral_code;
+    newUser.referred_by_user_id = referrer._id;
+    newUser.referral_bonus_eligible = true;
+
+    const updatedReferrer = await User.findByIdAndUpdate(
+        referrer._id,
+        { $inc: { referral_count: 1 } },
+        { new: true }
+    );
+    if (updatedReferrer && updatedReferrer.referral_count > 0 && updatedReferrer.referral_count % 5 === 0) {
+        await User.findByIdAndUpdate(referrer._id, {
+            $inc: { referral_reward_coupons_available: 1 }
+        });
+    }
+    return true;
+}
+
 //register user
 exports.registerUser = async (req, res) => {
 
     try {
 
-        const { first_name, last_name, email, password, phone, profile_img, address, status, is_verified } = req.body;
+        const { first_name, last_name, email, password, phone, profile_img, address, status, is_verified, referral_code } = req.body;
+        const normalizedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
 
         //check existing user
-        const userExists = await User.findOne({ email });
+        const userExists = await User.findOne({ email: normalizedEmail });
 
         if (userExists) {
             return res.status(400).json({
@@ -33,7 +82,7 @@ exports.registerUser = async (req, res) => {
         const user = await User.create({
             first_name,
             last_name,
-            email,
+            email: normalizedEmail,
             password: hashPassword,
             phone,
             profile_img,
@@ -42,9 +91,30 @@ exports.registerUser = async (req, res) => {
             is_verified
         });
 
+        await ensureUserReferralCode(user);
+        if (referral_code) {
+            const linked = await linkReferralCodeToUser(user, referral_code);
+            if (linked) await user.save();
+        }
+
+        const token = jwt.sign(
+            { id: user._id, role: "user" },
+            process.env.JWT_SECRET,
+            { expiresIn: "1d" }
+        );
+
         res.status(201).json({
             message: "User Created Successfully",
-            _id: user._id
+            _id: user._id,
+            token,
+            user: {
+                id: user._id,
+                first_name: user.first_name,
+                last_name: user.last_name,
+                email: user.email,
+                referral_code: user.referral_code,
+                referral_bonus_eligible: user.referral_bonus_eligible
+            }
         });
 
     } catch (error) {
@@ -60,10 +130,11 @@ exports.registerUser = async (req, res) => {
 //user login
 exports.loginUser = async (req, res) => {
     try {
-        const { email, password } = req.body;
+        const { email, password, referral_code } = req.body;
+        const normalizedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
 
         //check if user is there or not
-        const user = await User.findOne({ email });
+        const user = await User.findOne({ email: normalizedEmail });
         if (!user) {
             return res.status(400).json({ message: "Invalid email or password" });
         }
@@ -91,6 +162,10 @@ exports.loginUser = async (req, res) => {
         if (!user.first_login_at) {
             user.first_login_at = new Date();
         }
+        await ensureUserReferralCode(user);
+        if (isFirstLogin && referral_code && !user.referred_by_user_id) {
+            await linkReferralCodeToUser(user, referral_code);
+        }
         user.last_login = new Date();
         await user.save();
 
@@ -116,7 +191,9 @@ exports.loginUser = async (req, res) => {
                 id: user._id,
                 first_name: user.first_name,
                 last_name: user.last_name,
-                email: user.email
+                email: user.email,
+                profile_img: user.profile_img || "",
+                referral_code: user.referral_code
             }
         });
 
@@ -156,6 +233,8 @@ exports.getUserProfile = async (req, res) => {
                 message: "User not found"
             });
         }
+
+        await ensureUserReferralCode(user);
 
         res.status(200).json({
             message: "User fetched successfully",
@@ -636,5 +715,60 @@ exports.deleteUserAddress = async (req, res) => {
     } catch (error) {
         console.error('Error deleting address:', error);
         res.status(500).json({ success: false, message: "Error deleting address", error: error.message });
+    }
+};
+
+// Get logged in user's referral details & progress toward 5-friend 10% cart reward
+exports.getMyReferralInfo = async (req, res) => {
+    try {
+        const user = await User.findById(req.user.id);
+        if (!user) {
+            return res.status(404).json({ success: false, message: "User not found" });
+        }
+        const referralCode = await ensureUserReferralCode(user);
+
+        const referredUsers = await User.find({ referred_by_user_id: String(user._id) })
+            .select("first_name last_name createdAt")
+            .sort({ createdAt: -1 })
+            .lean();
+
+        const referralCount = Math.max(Number(user.referral_count || 0), referredUsers.length);
+        const currentUsed = Number(user.referral_reward_coupons_used || 0);
+        const expectedTotalRewards = Math.floor(referralCount / 5);
+        const syncedRewardsAvailable = Math.max(
+            Number(user.referral_reward_coupons_available || 0),
+            Math.max(0, expectedTotalRewards - currentUsed)
+        );
+        if (
+            Number(user.referral_count || 0) !== referralCount ||
+            Number(user.referral_reward_coupons_available || 0) !== syncedRewardsAvailable
+        ) {
+            user.referral_count = referralCount;
+            user.referral_reward_coupons_available = syncedRewardsAvailable;
+            await user.save();
+        }
+
+        const mod = referralCount % 5;
+        const friendsNeededForNextReward = 5 - mod;
+
+        res.status(200).json({
+            success: true,
+            referralCode,
+            referralCount,
+            targetPerReward: 5,
+            currentCycleCount: mod,
+            friendsNeededForNextReward,
+            rewardsAvailable: syncedRewardsAvailable,
+            rewardsUsed: currentUsed,
+            referredByCode: user.referred_by_code || "",
+            referralBonusEligible: Boolean(user.referral_bonus_eligible && !user.referral_bonus_used),
+            referredUsers: referredUsers.map((u) => ({
+                name: `${u.first_name || ""} ${u.last_name ? u.last_name[0] + "." : ""}`.trim() || "MediPulse User",
+                joinedAt: u.createdAt
+            }))
+        });
+    } catch (error) {
+        console.error("Error fetching referral info:", error);
+        res.status(500).json({ success: false, message: "Server error", error: error.message });
     }
 };

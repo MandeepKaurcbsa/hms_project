@@ -5,6 +5,7 @@ const authMiddleware = require('../middleware/authMiddleware');
 const doctorOnly = require('../middleware/doctorMiddleware');
 
 router.get('/coupon-eligibility', authMiddleware, paymentController.getCouponEligibility);
+router.get('/coupons', authMiddleware, paymentController.getMyCoupons);
 router.post('/create-order', authMiddleware, paymentController.createOrder);
 router.post('/verify-payment', authMiddleware, paymentController.verifyPayment);
 router.post('/place-cod-order', authMiddleware, paymentController.placeCodOrder);

@@ -1,6 +1,7 @@
 const Wishlist = require("../models/wishlistModel");
 const Medicine = require("../models/medicineModel");
 const Doctor = require("../models/doctorModel");
+const Cart = require("../models/cartModel");
 
 // Get logged-in user's wishlist (medicines + doctors)
 exports.getWishlist = async (req, res) => {
@@ -246,38 +247,110 @@ exports.addToWishlist = async (req, res) => {
     }
 };
 
-// Remove medicine from wishlist
+// Remove medicine from wishlist (atomic pull to avoid concurrent .save() VersionError)
 exports.removeFromWishlist = async (req, res) => {
     try {
         const user_id = req.user.id;
         const { medicine_id } = req.params;
 
-        const wishlist = await Wishlist.findOne({ user_id });
-
-        if (!wishlist) {
-            return res.status(200).json({
-                success: true,
-                message: "Wishlist is empty.",
-                total_items: 0
-            });
-        }
-
-        wishlist.items = wishlist.items.filter(
-            item => item.medicine_id.toString() !== medicine_id.toString()
+        const wishlist = await Wishlist.findOneAndUpdate(
+            { user_id },
+            { $pull: { items: { medicine_id: medicine_id.toString() } } },
+            { new: true }
         );
-
-        await wishlist.save();
 
         return res.status(200).json({
             success: true,
-            message: "Medicine removed from wishlist.",
-            total_items: wishlist.items.length,
+            message: wishlist ? "Medicine removed from wishlist." : "Wishlist is empty.",
+            total_items: wishlist ? (wishlist.items || []).length : 0,
             medicine_id
         });
     } catch (error) {
         return res.status(500).json({
             success: false,
             message: "Failed to remove medicine from wishlist.",
+            error: error.message
+        });
+    }
+};
+
+// Move all active in-stock wishlisted medicines into user's cart atomically
+exports.moveAllMedicinesToCart = async (req, res) => {
+    try {
+        const user_id = req.user.id;
+        const wishlist = await Wishlist.findOne({ user_id });
+
+        if (!wishlist || !Array.isArray(wishlist.items) || wishlist.items.length === 0) {
+            return res.status(200).json({
+                success: true,
+                message: "No medicines in wishlist.",
+                moved_count: 0,
+                moved_ids: [],
+                skipped_count: 0,
+                skipped_ids: []
+            });
+        }
+
+        const medicineIds = wishlist.items.map(item => item.medicine_id.toString());
+        const medicines = await Medicine.find({ _id: { $in: medicineIds } });
+        const medicineMap = new Map(medicines.map(med => [med._id.toString(), med]));
+
+        let cart = await Cart.findOne({ user_id });
+        if (!cart) {
+            cart = new Cart({ user_id, items: [] });
+        }
+
+        const movedIds = [];
+        const skippedIds = [];
+
+        for (const item of wishlist.items) {
+            const medId = item.medicine_id.toString();
+            const med = medicineMap.get(medId);
+
+            if (!med || med.status !== "active" || (med.stock_available || 0) <= 0) {
+                skippedIds.push(medId);
+                continue;
+            }
+
+            const existing = cart.items.find(c => c.medicine_id.toString() === medId);
+            if (existing) {
+                if (existing.quantity < med.stock_available) {
+                    existing.quantity += 1;
+                }
+            } else {
+                cart.items.push({
+                    medicine_id: med._id,
+                    quantity: 1,
+                    price_at_added: med.price,
+                    is_selected: true,
+                    added_at: new Date()
+                });
+            }
+            movedIds.push(medId);
+        }
+
+        if (movedIds.length > 0) {
+            await cart.save();
+            await Wishlist.updateOne(
+                { user_id },
+                { $pull: { items: { medicine_id: { $in: movedIds } } } }
+            );
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: movedIds.length > 0
+                ? `Moved ${movedIds.length} medicine(s) to cart.`
+                : "No in-stock medicines available to move.",
+            moved_count: movedIds.length,
+            moved_ids: movedIds,
+            skipped_count: skippedIds.length,
+            skipped_ids: skippedIds
+        });
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: "Failed to move wishlisted medicines to cart.",
             error: error.message
         });
     }
@@ -384,32 +457,22 @@ exports.toggleDoctorWishlistItem = async (req, res) => {
     }
 };
 
-// Remove doctor from wishlist
+// Remove doctor from wishlist (atomic pull to avoid concurrent .save() VersionError)
 exports.removeDoctorFromWishlist = async (req, res) => {
     try {
         const user_id = req.user.id;
         const { doctor_id } = req.params;
 
-        const wishlist = await Wishlist.findOne({ user_id });
-
-        if (!wishlist) {
-            return res.status(200).json({
-                success: true,
-                message: "Wishlist is empty.",
-                total_doctors: 0
-            });
-        }
-
-        wishlist.doctors = (wishlist.doctors || []).filter(
-            item => item.doctor_id.toString() !== doctor_id.toString()
+        const wishlist = await Wishlist.findOneAndUpdate(
+            { user_id },
+            { $pull: { doctors: { doctor_id: doctor_id.toString() } } },
+            { new: true }
         );
-
-        await wishlist.save();
 
         return res.status(200).json({
             success: true,
-            message: "Doctor removed from wishlist.",
-            total_doctors: wishlist.doctors.length,
+            message: wishlist ? "Doctor removed from wishlist." : "Wishlist is empty.",
+            total_doctors: wishlist ? (wishlist.doctors || []).length : 0,
             doctor_id
         });
     } catch (error) {

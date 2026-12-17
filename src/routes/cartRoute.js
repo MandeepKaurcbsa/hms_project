@@ -47,6 +47,14 @@ router.delete(
     cartController.removeMedicineFromCart
 );
 
+// Move medicine from cart back to wishlist
+router.post(
+    "/move-to-wishlist/:medicine_id",
+    authMiddleware,
+    userOnly,
+    cartController.moveMedicineToWishlist
+);
+
 // Clear entire cart
 router.delete(
     "/clear",

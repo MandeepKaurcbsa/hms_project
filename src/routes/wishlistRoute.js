@@ -28,6 +28,14 @@ router.post(
     wishlistController.addToWishlist
 );
 
+// Move all active in-stock wishlisted medicines to cart atomically
+router.post(
+    "/move-all-to-cart",
+    authMiddleware,
+    userOnly,
+    wishlistController.moveAllMedicinesToCart
+);
+
 // Remove medicine from wishlist
 router.delete(
     "/remove/:medicine_id",

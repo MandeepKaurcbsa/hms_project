@@ -3,6 +3,7 @@ const Doctor = require("../models/doctorModel");
 const Patient = require("../models/patientModel");
 const User = require("../models/userModel");
 const Prescription = require("../models/prescriptionModel");
+const Wishlist = require("../models/wishlistModel");
 const { WELCOME_COUPON_CODE, calculate10PercentDiscount, getUserCouponEligibility } = require("../services/couponService");
 const { sendAppointmentConfirmedEmail, sendAppointmentRejectedEmail, sendDoctorPaymentReceivedEmail } = require("../services/emailService");
 
@@ -552,6 +553,12 @@ exports.createAppointment = async (req, res) => {
                 $set: { first_appointment_coupon_used: true }
             });
         }
+
+        // Dynamically remove booked doctor from user's wishlist if present
+        await Wishlist.updateOne(
+            { user_id: req.user.id },
+            { $pull: { doctors: { doctor_id: doctor_id.toString() } } }
+        );
 
         res.status(201).json({
             message: appliedCouponCode

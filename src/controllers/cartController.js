@@ -5,6 +5,7 @@ const CART_WARNINGS = require("../utils/constants/cartWarnings");
 const CART_STATUS = require("../utils/constants/cartStatus"); 
 const validateCart = require("../services/cartValidationService");
 const PhSales = require("../models/phSalesModel");
+const Wishlist = require("../models/wishlistModel");
 
 /// Add medicine to cart
 exports.addMedicineToCart = async (req, res) => {
@@ -147,6 +148,12 @@ exports.addMedicineToCart = async (req, res) => {
         }
 
         await cart.save();
+
+        // Dynamically remove added medicine from user's wishlist if present
+        await Wishlist.updateOne(
+            { user_id },
+            { $pull: { items: { medicine_id: medicine_id.toString() } } }
+        );
 
         return res.status(200).json({
 
@@ -782,6 +789,69 @@ exports.removeMedicineFromCart = async (req, res) => {
             message: "Failed to remove medicine from cart.",
             error: error.message
 
+        });
+
+    }
+
+};
+
+// Move medicine from cart back to user's wishlist atomically
+exports.moveMedicineToWishlist = async (req, res) => {
+
+    try {
+
+        const user_id = req.user.id;
+        const { medicine_id } = req.params;
+
+        const medicine = await Medicine.findById(medicine_id);
+
+        if (!medicine) {
+
+            return res.status(404).json({
+                success: false,
+                message: "Medicine not found."
+            });
+
+        }
+
+        await Cart.updateOne(
+            { user_id },
+            { $pull: { items: { medicine_id: medicine_id.toString() } } }
+        );
+
+        let wishlist = await Wishlist.findOne({ user_id });
+
+        if (!wishlist) {
+            wishlist = new Wishlist({ user_id, items: [], doctors: [] });
+        }
+
+        const alreadyWishlisted = (wishlist.items || []).some(
+            item => item.medicine_id.toString() === medicine_id.toString()
+        );
+
+        if (!alreadyWishlisted) {
+            wishlist.items.push({
+                medicine_id: medicine._id.toString(),
+                added_at: new Date()
+            });
+            await wishlist.save();
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Medicine moved to wishlist successfully.",
+            medicine_id: medicine._id.toString(),
+            wishlist_total_items: (wishlist.items || []).length
+        });
+
+    }
+
+    catch (error) {
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to move medicine to wishlist.",
+            error: error.message
         });
 
     }

@@ -11,7 +11,10 @@ const { findOrderItemIndex, enrichOrdersForUser } = require('../services/orderEn
 const {
     WELCOME_COUPON_CODE,
     calculate10PercentDiscount,
-    getUserCouponEligibility
+    getUserCouponEligibility,
+    getUserCouponsDetails,
+    resolveOrderCoupon,
+    consumeOrderCoupon
 } = require('../services/couponService');
 const reviewController = require('./reviewController');
 const {
@@ -31,6 +34,16 @@ exports.getCouponEligibility = async (req, res) => {
         res.status(200).json({ success: true, ...eligibility });
     } catch (error) {
         console.error('Error checking coupon eligibility:', error);
+        res.status(500).json({ success: false, message: 'Server error', error: error.message });
+    }
+};
+
+exports.getMyCoupons = async (req, res) => {
+    try {
+        const coupons = await getUserCouponsDetails(req.user.id);
+        res.status(200).json({ success: true, coupons });
+    } catch (error) {
+        console.error('Error fetching coupons:', error);
         res.status(500).json({ success: false, message: 'Server error', error: error.message });
     }
 };
@@ -60,11 +73,7 @@ exports.createOrder = async (req, res) => {
                     return res.status(400).json({ success: false, message: '10% welcome coupon is valid only on your first appointment' });
                 }
             }
-        } else if (wantsCoupon) {
-            const eligibility = await getUserCouponEligibility(req.user.id);
-            if (!eligibility.firstOrderEligible) {
-                return res.status(400).json({ success: false, message: '10% welcome coupon is valid only on your first order' });
-            }
+        } else if (apply_coupon === true || coupon_code) {
             const cart = await Cart.findOne({ user_id: req.user.id });
             if (cart && cart.items.length > 0) {
                 let itemsSubtotal = 0;
@@ -73,8 +82,10 @@ exports.createOrder = async (req, res) => {
                     const price = medicine ? medicine.price : cartItem.price_at_added;
                     itemsSubtotal += price * cartItem.quantity;
                 }
-                const { discount } = calculate10PercentDiscount(itemsSubtotal);
-                payableAmount = Number((itemsSubtotal + 9 - discount).toFixed(2));
+                const resolved = await resolveOrderCoupon(req.user.id, itemsSubtotal, apply_coupon, coupon_code);
+                if (resolved.applied) {
+                    payableAmount = Number((itemsSubtotal + 9 - resolved.discountAmount).toFixed(2));
+                }
             }
         }
 
@@ -158,22 +169,21 @@ exports.verifyPayment = async (req, res) => {
             recipient_name: (delivery_address && delivery_address.recipient_name) || (orderingUser ? `${orderingUser.first_name || ''} ${orderingUser.last_name || ''}`.trim() : '')
         };
 
-        // Apply 10% welcome discount for user's first order if requested & eligible
-        const wantsWelcomeCoupon =
-            apply_coupon === true || String(coupon_code || '').trim().toUpperCase() === WELCOME_COUPON_CODE;
+        // Apply 10% eligible coupon (WELCOME10, REF10, or REFER5GET10) if requested
+        const originalGrandTotal = Number((grand_total + 9).toFixed(2));
         let appliedCouponCode = '';
         let discountAmount = 0;
-        const originalGrandTotal = Number((grand_total + 9).toFixed(2));
         let finalGrandTotal = originalGrandTotal;
 
-        if (wantsWelcomeCoupon) {
-            const eligibility = await getUserCouponEligibility(user_id);
-            if (!eligibility.firstOrderEligible) {
-                return res.status(400).json({ success: false, message: '10% welcome coupon is valid only on your first order' });
+        try {
+            const resolved = await resolveOrderCoupon(user_id, grand_total, apply_coupon, coupon_code);
+            if (resolved.applied) {
+                appliedCouponCode = resolved.couponCode;
+                discountAmount = resolved.discountAmount;
+                finalGrandTotal = Number((originalGrandTotal - discountAmount).toFixed(2));
             }
-            discountAmount = calculate10PercentDiscount(grand_total).discount;
-            appliedCouponCode = WELCOME_COUPON_CODE;
-            finalGrandTotal = Number((originalGrandTotal - discountAmount).toFixed(2));
+        } catch (couponErr) {
+            return res.status(400).json({ success: false, message: couponErr.message });
         }
 
         const newOrder = new Order({
@@ -196,7 +206,7 @@ exports.verifyPayment = async (req, res) => {
         await newOrder.save();
 
         if (appliedCouponCode) {
-            await User.findByIdAndUpdate(user_id, { $set: { first_order_coupon_used: true } });
+            await consumeOrderCoupon(user_id, appliedCouponCode);
         }
 
         if (availableBoy) {
@@ -262,22 +272,21 @@ exports.placeCodOrder = async (req, res) => {
             recipient_name: (delivery_address && delivery_address.recipient_name) || (orderingUser ? `${orderingUser.first_name || ''} ${orderingUser.last_name || ''}`.trim() : '')
         };
 
-        // Apply 10% welcome discount for user's first COD order if requested & eligible
-        const wantsWelcomeCoupon =
-            apply_coupon === true || String(coupon_code || '').trim().toUpperCase() === WELCOME_COUPON_CODE;
+        // Apply 10% eligible coupon (WELCOME10, REF10, or REFER5GET10) if requested
+        const originalGrandTotal = Number((grand_total + 9).toFixed(2));
         let appliedCouponCode = '';
         let discountAmount = 0;
-        const originalGrandTotal = Number((grand_total + 9).toFixed(2));
         let finalGrandTotal = originalGrandTotal;
 
-        if (wantsWelcomeCoupon) {
-            const eligibility = await getUserCouponEligibility(user_id);
-            if (!eligibility.firstOrderEligible) {
-                return res.status(400).json({ success: false, message: '10% welcome coupon is valid only on your first order' });
+        try {
+            const resolved = await resolveOrderCoupon(user_id, grand_total, apply_coupon, coupon_code);
+            if (resolved.applied) {
+                appliedCouponCode = resolved.couponCode;
+                discountAmount = resolved.discountAmount;
+                finalGrandTotal = Number((originalGrandTotal - discountAmount).toFixed(2));
             }
-            discountAmount = calculate10PercentDiscount(grand_total).discount;
-            appliedCouponCode = WELCOME_COUPON_CODE;
-            finalGrandTotal = Number((originalGrandTotal - discountAmount).toFixed(2));
+        } catch (couponErr) {
+            return res.status(400).json({ success: false, message: couponErr.message });
         }
 
         const newOrder = new Order({
@@ -300,7 +309,7 @@ exports.placeCodOrder = async (req, res) => {
         await newOrder.save();
 
         if (appliedCouponCode) {
-            await User.findByIdAndUpdate(user_id, { $set: { first_order_coupon_used: true } });
+            await consumeOrderCoupon(user_id, appliedCouponCode);
         }
 
         if (availableBoy) {

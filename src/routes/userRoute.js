@@ -21,7 +21,8 @@ const {
     getUserAddresses,
     addUserAddress,
     updateUserAddress,
-    deleteUserAddress
+    deleteUserAddress,
+    getMyReferralInfo
 } = require("../controllers/userController");
 
 const authMiddleware = require("../middleware/authMiddleware");
@@ -78,6 +79,9 @@ router.get("/addresses", authMiddleware, userOnly, getUserAddresses);
 router.post("/addresses", authMiddleware, userOnly, addUserAddress);
 router.put("/addresses/:addressId", authMiddleware, userOnly, updateUserAddress);
 router.delete("/addresses/:addressId", authMiddleware, userOnly, deleteUserAddress);
+
+// Referral details endpoint
+router.get("/referral", authMiddleware, userOnly, getMyReferralInfo);
 
 //get single user(admin fetches this)
 router.get("/:id", authMiddleware, adminOnly, getSingleUser);
