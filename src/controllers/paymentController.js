@@ -50,7 +50,7 @@ exports.getMyCoupons = async (req, res) => {
 
 exports.createOrder = async (req, res) => {
     try {
-        const { amount, appointment_id, apply_coupon, coupon_code } = req.body;
+        const { amount, appointment_id, apply_coupon, coupon_code, coupon_codes } = req.body;
         const wantsCoupon = apply_coupon === true || String(coupon_code || '').trim().toUpperCase() === WELCOME_COUPON_CODE;
         let payableAmount = Number(amount || 0);
 
@@ -73,7 +73,7 @@ exports.createOrder = async (req, res) => {
                     return res.status(400).json({ success: false, message: '10% welcome coupon is valid only on your first appointment' });
                 }
             }
-        } else if (apply_coupon === true || coupon_code) {
+        } else if (apply_coupon === true || coupon_code || (Array.isArray(coupon_codes) && coupon_codes.length > 0)) {
             const cart = await Cart.findOne({ user_id: req.user.id });
             if (cart && cart.items.length > 0) {
                 let itemsSubtotal = 0;
@@ -82,7 +82,7 @@ exports.createOrder = async (req, res) => {
                     const price = medicine ? medicine.price : cartItem.price_at_added;
                     itemsSubtotal += price * cartItem.quantity;
                 }
-                const resolved = await resolveOrderCoupon(req.user.id, itemsSubtotal, apply_coupon, coupon_code);
+                const resolved = await resolveOrderCoupon(req.user.id, itemsSubtotal, apply_coupon, coupon_code, coupon_codes);
                 if (resolved.applied) {
                     payableAmount = Number((itemsSubtotal + 9 - resolved.discountAmount).toFixed(2));
                 }
@@ -110,7 +110,7 @@ exports.createOrder = async (req, res) => {
 
 exports.verifyPayment = async (req, res) => {
     try {
-        const { razorpay_order_id, razorpay_payment_id, razorpay_signature, delivery_address, apply_coupon, coupon_code } = req.body;
+        const { razorpay_order_id, razorpay_payment_id, razorpay_signature, delivery_address, apply_coupon, coupon_code, coupon_codes } = req.body;
 
         const sign = razorpay_order_id + '|' + razorpay_payment_id;
         const expectedSign = crypto
@@ -176,7 +176,7 @@ exports.verifyPayment = async (req, res) => {
         let finalGrandTotal = originalGrandTotal;
 
         try {
-            const resolved = await resolveOrderCoupon(user_id, grand_total, apply_coupon, coupon_code);
+            const resolved = await resolveOrderCoupon(user_id, grand_total, apply_coupon, coupon_code, coupon_codes);
             if (resolved.applied) {
                 appliedCouponCode = resolved.couponCode;
                 discountAmount = resolved.discountAmount;
@@ -227,7 +227,7 @@ exports.verifyPayment = async (req, res) => {
 
 exports.placeCodOrder = async (req, res) => {
     try {
-        const { delivery_address, apply_coupon, coupon_code } = req.body;
+        const { delivery_address, apply_coupon, coupon_code, coupon_codes } = req.body;
         const user_id = req.user.id;
 
         const cart = await Cart.findOne({ user_id });
@@ -279,7 +279,7 @@ exports.placeCodOrder = async (req, res) => {
         let finalGrandTotal = originalGrandTotal;
 
         try {
-            const resolved = await resolveOrderCoupon(user_id, grand_total, apply_coupon, coupon_code);
+            const resolved = await resolveOrderCoupon(user_id, grand_total, apply_coupon, coupon_code, coupon_codes);
             if (resolved.applied) {
                 appliedCouponCode = resolved.couponCode;
                 discountAmount = resolved.discountAmount;
