@@ -8,20 +8,37 @@ const { sendDeliveryOtpEmail } = require('../services/emailService');
 exports.registerDeliveryBoy = async (req, res) => {
     try {
         const { first_name, last_name, email, password, phone, vehicle_number } = req.body;
-        
-        let existingUser = await DeliveryBoy.findOne({ email });
-        if (existingUser) return res.status(400).json({ success: false, message: 'Email already exists' });
-        
+        const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+
+        if (!first_name || !last_name || !normalizedEmail || !password || !phone || !vehicle_number) {
+            return res.status(400).json({ success: false, message: 'All fields are required' });
+        }
+
+        const existingUser = await DeliveryBoy.findOne({ email: normalizedEmail });
+        if (existingUser) {
+            return res.status(400).json({ success: false, message: 'Email already exists' });
+        }
+
         const salt = await bcrypt.genSalt(10);
         const hashedPassword = await bcrypt.hash(password, salt);
-        
+
         const newDeliveryBoy = new DeliveryBoy({
-            first_name, last_name, email, password: hashedPassword, phone, vehicle_number
+            first_name: first_name.trim(),
+            last_name: last_name.trim(),
+            email: normalizedEmail,
+            password: hashedPassword,
+            phone: phone.trim(),
+            vehicle_number: vehicle_number.trim(),
+            status: 'offline',
+            approval_status: 'pending'
         });
         await newDeliveryBoy.save();
-        
-        const token = jwt.sign({ id: newDeliveryBoy._id, role: 'delivery' }, process.env.JWT_SECRET || 'secret', { expiresIn: '7d' });
-        res.status(201).json({ success: true, message: 'Registered successfully', token, deliveryBoy: newDeliveryBoy });
+
+        res.status(201).json({
+            success: true,
+            pendingApproval: true,
+            message: 'Registration request sent to Admin! You can log in once approved.'
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: 'Server error', error: error.message });
     }
@@ -30,16 +47,115 @@ exports.registerDeliveryBoy = async (req, res) => {
 exports.loginDeliveryBoy = async (req, res) => {
     try {
         const { email, password } = req.body;
-        const deliveryBoy = await DeliveryBoy.findOne({ email });
+        const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+        if (!normalizedEmail || !password) {
+            return res.status(400).json({ success: false, message: 'Email and password are required' });
+        }
+
+        const deliveryBoy = await DeliveryBoy.findOne({ email: normalizedEmail });
         if (!deliveryBoy) return res.status(400).json({ success: false, message: 'Invalid credentials' });
-        
+
         const isMatch = await bcrypt.compare(password, deliveryBoy.password);
         if (!isMatch) return res.status(400).json({ success: false, message: 'Invalid credentials' });
-        
+
+        if (deliveryBoy.approval_status === 'pending') {
+            return res.status(403).json({
+                success: false,
+                approval_status: 'pending',
+                message: 'Your registration request is pending Admin approval. Please wait for approval before logging in.'
+            });
+        }
+
+        if (deliveryBoy.approval_status === 'rejected') {
+            const reason = deliveryBoy.rejection_reason ? `: ${deliveryBoy.rejection_reason}` : '.';
+            return res.status(403).json({
+                success: false,
+                approval_status: 'rejected',
+                message: `Your registration request was rejected by Admin${reason}`
+            });
+        }
+
+        if (deliveryBoy.status === 'offline') {
+            deliveryBoy.status = 'available';
+            await deliveryBoy.save();
+        }
+
         const token = jwt.sign({ id: deliveryBoy._id, role: 'delivery' }, process.env.JWT_SECRET || 'secret', { expiresIn: '7d' });
-        res.status(200).json({ success: true, message: 'Login successful', token, deliveryBoy });
+        const safePartner = deliveryBoy.toObject();
+        delete safePartner.password;
+
+        res.status(200).json({ success: true, message: 'Login successful', token, deliveryBoy: safePartner });
     } catch (error) {
         res.status(500).json({ success: false, message: 'Server error', error: error.message });
+    }
+};
+
+// Admin: Get all delivery partner registration requests
+exports.getAllDeliveryPartners = async (req, res) => {
+    try {
+        const partners = await DeliveryBoy.find()
+            .select('-password')
+            .sort({ createdAt: -1 });
+        res.status(200).json({
+            success: true,
+            partners
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: 'Failed to fetch delivery partners', error: error.message });
+    }
+};
+
+// Admin: Approve delivery partner
+exports.approveDeliveryPartner = async (req, res) => {
+    try {
+        const partner = await DeliveryBoy.findById(req.params.id);
+        if (!partner) {
+            return res.status(404).json({ success: false, message: 'Delivery partner not found' });
+        }
+
+        partner.approval_status = 'approved';
+        partner.rejection_reason = '';
+        partner.approved_at = new Date();
+        if (partner.status === 'offline') {
+            partner.status = 'available';
+        }
+        await partner.save();
+
+        const safePartner = partner.toObject();
+        delete safePartner.password;
+        res.status(200).json({
+            success: true,
+            message: `${partner.first_name} ${partner.last_name} approved successfully`,
+            partner: safePartner
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: 'Failed to approve delivery partner', error: error.message });
+    }
+};
+
+// Admin: Reject delivery partner
+exports.rejectDeliveryPartner = async (req, res) => {
+    try {
+        const { reason } = req.body || {};
+        const partner = await DeliveryBoy.findById(req.params.id);
+        if (!partner) {
+            return res.status(404).json({ success: false, message: 'Delivery partner not found' });
+        }
+
+        partner.approval_status = 'rejected';
+        partner.status = 'offline';
+        partner.rejection_reason = typeof reason === 'string' ? reason.trim() : '';
+        await partner.save();
+
+        const safePartner = partner.toObject();
+        delete safePartner.password;
+        res.status(200).json({
+            success: true,
+            message: `${partner.first_name} ${partner.last_name} rejected`,
+            partner: safePartner
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: 'Failed to reject delivery partner', error: error.message });
     }
 };
 
