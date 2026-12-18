@@ -160,8 +160,8 @@ exports.verifyPayment = async (req, res) => {
             total_quantity += cartItem.quantity;
         }
 
-        // Auto-assign delivery boy
-        const availableBoy = await DeliveryBoy.findOne({ status: 'available' });
+        // Auto-assign approved available delivery boy
+        const availableBoy = await DeliveryBoy.findOne({ status: 'available', approval_status: 'approved' });
         const orderingUser = await User.findById(user_id).select('first_name last_name phone').lean();
         const enrichedAddress = {
             ...(delivery_address || {}),
@@ -264,7 +264,7 @@ exports.placeCodOrder = async (req, res) => {
             total_quantity += cartItem.quantity;
         }
 
-        const availableBoy = await DeliveryBoy.findOne({ status: 'available' });
+        const availableBoy = await DeliveryBoy.findOne({ status: 'available', approval_status: 'approved' });
         const orderingUser = await User.findById(user_id).select('first_name last_name phone').lean();
         const enrichedAddress = {
             ...(delivery_address || {}),
