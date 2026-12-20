@@ -1148,7 +1148,7 @@ const cart = await Cart.findOne({ user_id }).session(session);
         }
     },
     {
-        new: true,
+        returnDocument: 'after',
         session
     }
 );

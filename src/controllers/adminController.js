@@ -399,7 +399,7 @@ exports.updateDoctorProfile = async (req, res) => {
             }
         }
 
-        const updatedDoctor = await Doctor.findByIdAndUpdate(doctorId, updateData, { new: true });
+        const updatedDoctor = await Doctor.findByIdAndUpdate(doctorId, updateData, { returnDocument: 'after' });
 
         res.status(200).json({
             message: "Doctor profile updated successfully",
@@ -517,7 +517,7 @@ exports.updatePharmacistProfile = async (req, res) => {
 
         delete updateData.password;
 
-        const updatedPharmacist = await Pharmacist.findByIdAndUpdate(pharmacistId, updateData, { new: true });
+        const updatedPharmacist = await Pharmacist.findByIdAndUpdate(pharmacistId, updateData, { returnDocument: 'after' });
 
         res.status(200).json({
             message: "Pharmacist updated successfully",
