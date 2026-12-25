@@ -256,7 +256,7 @@ exports.removeFromWishlist = async (req, res) => {
         const wishlist = await Wishlist.findOneAndUpdate(
             { user_id },
             { $pull: { items: { medicine_id: medicine_id.toString() } } },
-            { new: true }
+            { returnDocument: 'after' }
         );
 
         return res.status(200).json({
@@ -466,7 +466,7 @@ exports.removeDoctorFromWishlist = async (req, res) => {
         const wishlist = await Wishlist.findOneAndUpdate(
             { user_id },
             { $pull: { doctors: { doctor_id: doctor_id.toString() } } },
-            { new: true }
+            { returnDocument: 'after' }
         );
 
         return res.status(200).json({

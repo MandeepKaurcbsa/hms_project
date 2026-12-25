@@ -1,4 +1,5 @@
 const Medicine = require("../models/medicineModel");
+const Pharmacist = require("../models/pharmacistModel");
 const cloudinary = require("../config/cloudinary");
 
 exports.createMedicine = async (req, res) => {
@@ -83,6 +84,18 @@ exports.createMedicine = async (req, res) => {
             });
         }
 
+        // Resolve seller/pharmacist metadata (defaults to Rubina rubina@gmail.com)
+        let ownerPharmacist = null;
+        if (req.user && req.user.role === "pharmacist" && req.user.id) {
+            ownerPharmacist = await Pharmacist.findById(req.user.id).select("_id first_name last_name email pharmacy_name").lean();
+        }
+        if (!ownerPharmacist) {
+            ownerPharmacist = await Pharmacist.findOne({ email: "rubina@gmail.com" }).select("_id first_name last_name email pharmacy_name").lean();
+        }
+
+        const parsedPrescription =
+            requires_prescription === true || requires_prescription === "true";
+
         // Create medicine
         const medicine = await Medicine.create({
             medicine_name: medicine_name.trim(),
@@ -91,13 +104,17 @@ exports.createMedicine = async (req, res) => {
             manufacturer: manufacturer.trim(),
             strength: strength.trim(),
             unit,
-            price,
-            stock_available,
+            price: Number(price),
+            stock_available: Number(stock_available),
             description,
             medicine_image: medicine_image_url,
-            requires_prescription,
+            requires_prescription: parsedPrescription,
             mfg_date,
-            expiry_date
+            expiry_date,
+            pharmacist_id: ownerPharmacist?._id || "PHR-010",
+            added_by_name: ownerPharmacist ? `${ownerPharmacist.first_name} ${ownerPharmacist.last_name}`.trim() : "Rubina Mandal",
+            added_by_email: ownerPharmacist?.email || "rubina@gmail.com",
+            pharmacy_name: ownerPharmacist?.pharmacy_name || "Shyam Medical"
         });
 
         return res.status(201).json({

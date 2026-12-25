@@ -128,7 +128,7 @@ exports.submitOrderReview = async (req, res) => {
         item_index: idx,
       },
       { $set: reviewUpdate },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
     );
 
     const [enrichedOrder] = await enrichOrdersForUser([order], req.user.id);

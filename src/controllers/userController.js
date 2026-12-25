@@ -48,7 +48,7 @@ async function linkReferralCodeToUser(newUser, rawReferralCode) {
     const updatedReferrer = await User.findByIdAndUpdate(
         referrer._id,
         { $inc: { referral_count: 1 } },
-        { new: true }
+        { returnDocument: 'after' }
     );
     if (updatedReferrer && updatedReferrer.referral_count > 0 && updatedReferrer.referral_count % 5 === 0) {
         await User.findByIdAndUpdate(referrer._id, {
@@ -334,7 +334,7 @@ exports.updateUser = async (req, res) => {
             req.user.id,
             updateFields,
             {
-                new: true,
+                returnDocument: 'after',
                 runValidators: true
             }
         ).select("-password -last_login");
@@ -366,7 +366,7 @@ exports.inactivateUser = async (req, res) => {
         const user = await User.findByIdAndUpdate(
             req.params.id,
             { status: "inactive" },
-            { new: true }
+            { returnDocument: 'after' }
         ).select("-password");
 
         if (!user) {
@@ -395,7 +395,7 @@ exports.blockUser = async (req, res) => {
         const user = await User.findByIdAndUpdate(
             req.params.id,
             { status: "blocked" },
-            { new: true }
+            { returnDocument: 'after' }
         ).select("-password");
 
         if (!user) {
@@ -424,7 +424,7 @@ exports.activateUser = async (req, res) => {
         const user = await User.findByIdAndUpdate(
             req.params.id,
             { status: "active" },
-            { new: true }
+            { returnDocument: 'after' }
         ).select("-password");
 
         if (!user) {

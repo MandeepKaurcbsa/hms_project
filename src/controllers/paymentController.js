@@ -7,6 +7,7 @@ const DeliveryBoy = require('../models/deliveryBoyModel');
 const Appointment = require('../models/appointModel');
 const User = require('../models/userModel');
 const Doctor = require('../models/doctorModel');
+const cloudinary = require('../config/cloudinary');
 const { findOrderItemIndex, enrichOrdersForUser } = require('../services/orderEnrichmentService');
 const {
     WELCOME_COUPON_CODE,
@@ -28,6 +29,31 @@ const razorpayInstance = new Razorpay({
     key_secret: process.env.RAZORPAY_SECRET
 });
 
+// Pick an approved delivery partner cleanly (preferring available, then least active load)
+async function pickApprovedDeliveryBoy() {
+    const approvedPartners = await DeliveryBoy.find({
+        approval_status: 'approved',
+        status: { $ne: 'offline' }
+    });
+    if (!approvedPartners.length) return null;
+
+    const available = approvedPartners.find((p) => p.status === 'available');
+    if (available) return available;
+
+    const activeCounts = await Order.aggregate([
+        {
+            $match: {
+                delivery_boy_id: { $in: approvedPartners.map((p) => p._id) },
+                status: { $nin: ['delivered', 'cancelled'] }
+            }
+        },
+        { $group: { _id: '$delivery_boy_id', count: { $sum: 1 } } }
+    ]);
+    const countMap = new Map(activeCounts.map((c) => [String(c._id), c.count]));
+    approvedPartners.sort((a, b) => (countMap.get(String(a._id)) || 0) - (countMap.get(String(b._id)) || 0));
+    return approvedPartners[0] || null;
+}
+
 exports.getCouponEligibility = async (req, res) => {
     try {
         const eligibility = await getUserCouponEligibility(req.user.id);
@@ -47,6 +73,54 @@ exports.getMyCoupons = async (req, res) => {
         res.status(500).json({ success: false, message: 'Server error', error: error.message });
     }
 };
+
+// Validate & atomically deduct stock when an order is placed (with rollback on partial failure)
+async function reserveAndDeductOrderStock(orderItems = []) {
+    const deducted = [];
+    for (const item of orderItems) {
+        const qty = Number(item.quantity || 1);
+        if (!item.medicine_id || qty <= 0) continue;
+
+        const med = await Medicine.findById(item.medicine_id).select('medicine_name stock_available').lean();
+        if (!med) {
+            throw Object.assign(new Error(`Medicine "${item.medicine_name || item.medicine_id}" is no longer available`), { statusCode: 400 });
+        }
+        if (Number(med.stock_available || 0) < qty) {
+            throw Object.assign(
+                new Error(`Insufficient stock for ${med.medicine_name}: only ${med.stock_available} left, requested ${qty}`),
+                { statusCode: 400 }
+            );
+        }
+
+        const updated = await Medicine.findOneAndUpdate(
+            { _id: item.medicine_id, stock_available: { $gte: qty } },
+            { $inc: { stock_available: -qty } },
+            { returnDocument: 'after' }
+        );
+
+        if (!updated) {
+            for (const prev of deducted) {
+                await Medicine.findByIdAndUpdate(prev.medicine_id, { $inc: { stock_available: prev.qty } });
+            }
+            throw Object.assign(
+                new Error(`Insufficient stock for ${med.medicine_name}: stock changed while placing order`),
+                { statusCode: 409 }
+            );
+        }
+        deducted.push({ medicine_id: item.medicine_id, qty });
+    }
+    return true;
+}
+
+async function restoreOrderStock(order) {
+    if (!order || !order.stock_deducted) return;
+    for (const item of order.items || []) {
+        const qty = Number(item.quantity || 1);
+        if (!item.medicine_id || qty <= 0) continue;
+        await Medicine.findByIdAndUpdate(item.medicine_id, { $inc: { stock_available: qty } });
+    }
+    order.stock_deducted = false;
+}
 
 exports.createOrder = async (req, res) => {
     try {
@@ -73,18 +147,28 @@ exports.createOrder = async (req, res) => {
                     return res.status(400).json({ success: false, message: '10% welcome coupon is valid only on your first appointment' });
                 }
             }
-        } else if (apply_coupon === true || coupon_code) {
+        } else if (apply_coupon === true || coupon_code || req.user?.id) {
             const cart = await Cart.findOne({ user_id: req.user.id });
             if (cart && cart.items.length > 0) {
                 let itemsSubtotal = 0;
                 for (const cartItem of cart.items) {
                     const medicine = await Medicine.findById(cartItem.medicine_id);
+                    if (!medicine || Number(medicine.stock_available || 0) < Number(cartItem.quantity || 1)) {
+                        return res.status(400).json({
+                            success: false,
+                            message: medicine
+                                ? `Insufficient stock for ${medicine.medicine_name}: only ${medicine.stock_available} left`
+                                : 'One or more medicines in your cart are unavailable'
+                        });
+                    }
                     const price = medicine ? medicine.price : cartItem.price_at_added;
                     itemsSubtotal += price * cartItem.quantity;
                 }
-                const resolved = await resolveOrderCoupon(req.user.id, itemsSubtotal, apply_coupon, coupon_code);
-                if (resolved.applied) {
-                    payableAmount = Number((itemsSubtotal + 9 - resolved.discountAmount).toFixed(2));
+                if (apply_coupon === true || coupon_code) {
+                    const resolved = await resolveOrderCoupon(req.user.id, itemsSubtotal, apply_coupon, coupon_code);
+                    if (resolved.applied) {
+                        payableAmount = Number((itemsSubtotal + 9 - resolved.discountAmount).toFixed(2));
+                    }
                 }
             }
         }
@@ -160,8 +244,7 @@ exports.verifyPayment = async (req, res) => {
             total_quantity += cartItem.quantity;
         }
 
-        // Auto-assign approved available delivery boy
-        const availableBoy = await DeliveryBoy.findOne({ status: 'available', approval_status: 'approved' });
+        // Orders enter Available Pickups (delivery_boy_id: null) so a Delivery Partner accepts the pickup directly
         const orderingUser = await User.findById(user_id).select('first_name last_name phone').lean();
         const enrichedAddress = {
             ...(delivery_address || {}),
@@ -186,13 +269,20 @@ exports.verifyPayment = async (req, res) => {
             return res.status(400).json({ success: false, message: couponErr.message });
         }
 
+        try {
+            await reserveAndDeductOrderStock(orderItems);
+        } catch (stockErr) {
+            return res.status(stockErr.statusCode || 400).json({ success: false, message: stockErr.message });
+        }
+
         const newOrder = new Order({
             user_id,
-            delivery_boy_id: availableBoy ? availableBoy._id : null,
+            delivery_boy_id: null,
             razorpay_order_id,
             razorpay_payment_id,
             payment_mode: 'UPI',
             payment_status: 'paid',
+            stock_deducted: true,
             items: orderItems,
             total_items: orderItems.length,
             total_quantity,
@@ -207,11 +297,6 @@ exports.verifyPayment = async (req, res) => {
 
         if (appliedCouponCode) {
             await consumeOrderCoupon(user_id, appliedCouponCode);
-        }
-
-        if (availableBoy) {
-            availableBoy.status = 'busy';
-            await availableBoy.save();
         }
 
         // Clear the user's cart
@@ -264,7 +349,7 @@ exports.placeCodOrder = async (req, res) => {
             total_quantity += cartItem.quantity;
         }
 
-        const availableBoy = await DeliveryBoy.findOne({ status: 'available', approval_status: 'approved' });
+        // Orders enter Available Pickups (delivery_boy_id: null) so a Delivery Partner accepts the pickup directly
         const orderingUser = await User.findById(user_id).select('first_name last_name phone').lean();
         const enrichedAddress = {
             ...(delivery_address || {}),
@@ -289,13 +374,20 @@ exports.placeCodOrder = async (req, res) => {
             return res.status(400).json({ success: false, message: couponErr.message });
         }
 
+        try {
+            await reserveAndDeductOrderStock(orderItems);
+        } catch (stockErr) {
+            return res.status(stockErr.statusCode || 400).json({ success: false, message: stockErr.message });
+        }
+
         const newOrder = new Order({
             user_id,
-            delivery_boy_id: availableBoy ? availableBoy._id : null,
+            delivery_boy_id: null,
             razorpay_order_id: 'COD_' + Date.now(),
             razorpay_payment_id: 'COD_PAYMENT',
             payment_mode: 'COD',
             payment_status: 'pending',
+            stock_deducted: true,
             items: orderItems,
             total_items: orderItems.length,
             total_quantity,
@@ -303,18 +395,13 @@ exports.placeCodOrder = async (req, res) => {
             discount_amount: discountAmount,
             original_grand_total: originalGrandTotal,
             grand_total: finalGrandTotal,
-            status: 'processing',
+            status: 'paid',
             delivery_address: enrichedAddress
         });
         await newOrder.save();
 
         if (appliedCouponCode) {
             await consumeOrderCoupon(user_id, appliedCouponCode);
-        }
-
-        if (availableBoy) {
-            availableBoy.status = 'busy';
-            await availableBoy.save();
         }
 
         cart.items = [];
@@ -358,10 +445,57 @@ exports.deleteOrder = async (req, res) => {
 
 exports.getAllOrders = async (req, res) => {
     try {
-        const orders = await Order.find().populate('user_id', 'first_name last_name email').sort({ placed_at: -1 });
+        const orders = await Order.find()
+            .populate('user_id', 'first_name last_name email phone')
+            .populate('delivery_boy_id', 'first_name last_name phone vehicle_number')
+            .sort({ placed_at: -1 });
         res.status(200).json({ success: true, orders });
     } catch (error) {
         console.error('Error fetching all orders:', error);
+        res.status(500).json({ success: false, message: 'Server error', error: error.message });
+    }
+};
+
+exports.assignDeliveryPartner = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { delivery_boy_id } = req.body;
+
+        const order = await Order.findById(id);
+        if (!order) {
+            return res.status(404).json({ success: false, message: 'Order not found' });
+        }
+
+        if (!delivery_boy_id) {
+            order.delivery_boy_id = null;
+            await order.save();
+            return res.status(200).json({ success: true, message: 'Delivery partner unassigned', order });
+        }
+
+        const partner = await DeliveryBoy.findOne({ _id: delivery_boy_id, approval_status: 'approved' });
+        if (!partner) {
+            return res.status(404).json({ success: false, message: 'Approved delivery partner not found' });
+        }
+
+        order.delivery_boy_id = partner._id;
+        await order.save();
+
+        if (partner.status === 'available') {
+            partner.status = 'busy';
+            await partner.save();
+        }
+
+        const updated = await Order.findById(id)
+            .populate('user_id', 'first_name last_name email phone')
+            .populate('delivery_boy_id', 'first_name last_name phone vehicle_number');
+
+        res.status(200).json({
+            success: true,
+            message: `Assigned to ${partner.first_name} ${partner.last_name}`,
+            order: updated
+        });
+    } catch (error) {
+        console.error('Error assigning delivery partner:', error);
         res.status(500).json({ success: false, message: 'Server error', error: error.message });
     }
 };
@@ -371,7 +505,7 @@ exports.updateOrderStatus = async (req, res) => {
         const { id } = req.params;
         const { status } = req.body;
 
-        const validStatuses = ['pending', 'paid', 'processing', 'shipped', 'out_for_delivery', 'delivered', 'cancelled'];
+        const validStatuses = ['pending', 'paid', 'packed', 'processing', 'shipped', 'in_transit', 'out_for_delivery', 'delivered', 'cancelled'];
         if (!validStatuses.includes(status)) {
             return res.status(400).json({ success: false, message: 'Invalid status' });
         }
@@ -381,6 +515,15 @@ exports.updateOrderStatus = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Order not found' });
         }
 
+        if (status === 'cancelled' && order.status === 'delivered') {
+            return res.status(400).json({ success: false, message: 'Delivered order cannot be cancelled' });
+        }
+
+        // Restore medicine stock dynamically if an active stock-deducted order is cancelled
+        if (status === 'cancelled' && order.status !== 'cancelled' && order.stock_deducted) {
+            await restoreOrderStock(order);
+        }
+
         order.status = status;
 
         // update tracking timestamps
@@ -388,8 +531,10 @@ exports.updateOrderStatus = async (req, res) => {
             order.tracking = {};
         }
 
+        if (status === 'packed') order.tracking.packed_at = new Date();
         if (status === 'processing') order.tracking.processing_at = new Date();
         if (status === 'shipped') order.tracking.shipped_at = new Date();
+        if (status === 'in_transit') order.tracking.in_transit_at = new Date();
         if (status === 'out_for_delivery') order.tracking.out_for_delivery_at = new Date();
         if (status === 'delivered') order.tracking.delivered_at = new Date();
 
@@ -701,9 +846,10 @@ exports.submitOrderItemReview = reviewController.submitOrderReview;
 exports.requestOrderExchangeReturn = async (req, res) => {
     try {
         const { id } = req.params;
-        const { medicine_id, item_index, exchange_type, exchange_reason, condition_accepted } = req.body;
+        const { medicine_id, item_index, exchange_type, exchange_reason, condition_accepted, customer_upi, user_photo_base64 } = req.body || {};
 
         const normalizedType = exchange_type === 'return' ? 'return' : 'exchange';
+        const isConditionAccepted = condition_accepted === true || condition_accepted === 'true';
 
         const order = await Order.findById(id);
         if (!order) {
@@ -721,7 +867,7 @@ exports.requestOrderExchangeReturn = async (req, res) => {
             });
         }
 
-        if (!condition_accepted) {
+        if (!isConditionAccepted) {
             return res.status(400).json({
                 success: false,
                 message: 'Please accept that the product is in its real condition only'
@@ -746,7 +892,8 @@ exports.requestOrderExchangeReturn = async (req, res) => {
             });
         }
 
-        const idx = findOrderItemIndex(order, medicine_id, item_index);
+        const parsedIdx = item_index !== undefined && item_index !== '' ? Number(item_index) : undefined;
+        const idx = findOrderItemIndex(order, medicine_id, Number.isInteger(parsedIdx) ? parsedIdx : undefined);
         if (idx === -1) {
             return res.status(404).json({ success: false, message: 'Order item not found' });
         }
@@ -758,11 +905,35 @@ exports.requestOrderExchangeReturn = async (req, res) => {
             });
         }
 
+        // Upload optional user photo (Return / Exchange condition photo for Pharmacist)
+        let userPhotoUrl = '';
+        if (req.file && req.file.buffer) {
+            const dataURI = `data:${req.file.mimetype || 'image/jpeg'};base64,${Buffer.from(req.file.buffer).toString('base64')}`;
+            try {
+                const up = await cloudinary.uploader.upload(dataURI, { folder: 'medipulse/exchange_return_user_photos' });
+                userPhotoUrl = up.secure_url;
+            } catch {
+                userPhotoUrl = dataURI;
+            }
+        } else if (typeof user_photo_base64 === 'string' && user_photo_base64.startsWith('data:image/')) {
+            try {
+                const up = await cloudinary.uploader.upload(user_photo_base64, { folder: 'medipulse/exchange_return_user_photos' });
+                userPhotoUrl = up.secure_url;
+            } catch {
+                userPhotoUrl = user_photo_base64;
+            }
+        }
+
         order.items[idx].exchange_status = 'requested';
         order.items[idx].exchange_type = normalizedType;
         order.items[idx].exchange_reason = typeof exchange_reason === 'string' ? exchange_reason.trim() : '';
         order.items[idx].exchange_condition_accepted = true;
         order.items[idx].exchange_requested_at = now;
+        order.items[idx].exchange_stage = 'requested';
+        order.items[idx].exchange_user_photo = userPhotoUrl;
+        order.items[idx].exchange_customer_upi = typeof customer_upi === 'string' ? customer_upi.trim() : '';
+        order.items[idx].exchange_refund_amount = normalizedType === 'return' ? Number(order.items[idx].subtotal || 0) : 0;
+        order.items[idx].exchange_refund_status = normalizedType === 'return' ? 'pending' : '';
         order.markModified('items');
         await order.save();
         const [enrichedOrder] = await enrichOrdersForUser([order], req.user.id);

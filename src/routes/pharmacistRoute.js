@@ -13,13 +13,23 @@ const pharmacistOnly = require("../middleware/pharmacistMiddleware");
 router.post("/login", pharmacistController.pharmacistLogin);
 
 //fetch profile api by pharmacist 
- router.get("/profile", authMiddleware, pharmacistOnly, pharmacistController.getPharmacistProfile);
+router.get("/profile", authMiddleware, pharmacistOnly, pharmacistController.getPharmacistProfile);
+
+//customer medicine orders for pharmacist approval, stock check & pack
+router.get("/orders", authMiddleware, pharmacistOnly, pharmacistController.getCustomerMedicineOrders);
+router.put("/orders/:order_id/accept-pack", authMiddleware, pharmacistOnly, pharmacistController.acceptAndPackOrder);
+
+//customer exchange & return requests for pharmacist stock check, approval, rejection & restock
+router.get("/exchange-returns", authMiddleware, pharmacistOnly, pharmacistController.getExchangeReturnsForPharmacist);
+router.put("/exchange-return/:order_id/approve", authMiddleware, pharmacistOnly, pharmacistController.approveExchangeReturn);
+router.put("/exchange-return/:order_id/reject", authMiddleware, pharmacistOnly, pharmacistController.rejectExchangeReturn);
+router.put("/exchange-return/:order_id/restock", authMiddleware, pharmacistOnly, pharmacistController.restockReturnedMedicine);
 
 //get all pharmacist 
 router.get("/all", authMiddleware, adminOnly, pharmacistController.getAllPharmacists);
 
 //get single pharmacist 
- router.get("/:id", authMiddleware, adminOnly, pharmacistController.getSinglePharmacist);
+router.get("/:id", authMiddleware, adminOnly, pharmacistController.getSinglePharmacist);
 
 const upload = require("../middleware/uploadMiddleware");
 
@@ -35,4 +45,4 @@ router.put("/:id/status", authMiddleware, adminOnly, pharmacistController.update
 //reset password (unauthenticated / forgot password)
 router.put("/reset-password", pharmacistController.resetPassword);
 
-module.exports = router;
+module.exports = router;

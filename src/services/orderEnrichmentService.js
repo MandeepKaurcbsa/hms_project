@@ -1,5 +1,6 @@
 const User = require('../models/userModel');
 const Doctor = require('../models/doctorModel');
+const DeliveryBoy = require('../models/deliveryBoyModel');
 const Medicine = require('../models/medicineModel');
 const Review = require('../models/reviewModel');
 
@@ -29,14 +30,16 @@ async function enrichOrdersForUser(ordersList, userId) {
 
   const orderIds = [];
   const medicineIds = new Set();
+  const deliveryBoyIds = new Set();
   ordersList.forEach((o) => {
     if (o._id) orderIds.push(String(o._id));
+    if (o.delivery_boy_id) deliveryBoyIds.add(String(o.delivery_boy_id));
     (o.items || []).forEach((it) => {
       if (it.medicine_id) medicineIds.add(it.medicine_id);
     });
   });
 
-  const [medicines, reviews] = await Promise.all([
+  const [medicines, reviews, deliveryBoys] = await Promise.all([
     medicineIds.size > 0
       ? Medicine.find({ _id: { $in: Array.from(medicineIds) } })
           .select('_id expiry_date strength unit category manufacturer generic_name medicine_image')
@@ -45,9 +48,15 @@ async function enrichOrdersForUser(ordersList, userId) {
     orderIds.length > 0
       ? Review.find({ order_id: { $in: orderIds } }).lean()
       : [],
+    deliveryBoyIds.size > 0
+      ? DeliveryBoy.find({ _id: { $in: Array.from(deliveryBoyIds) } })
+          .select('_id first_name last_name phone')
+          .lean()
+      : [],
   ]);
 
   const medMap = new Map(medicines.map((m) => [String(m._id), m]));
+  const deliveryBoyMap = new Map(deliveryBoys.map((d) => [String(d._id), d]));
   const reviewMap = new Map();
   reviews.forEach((r) => {
     reviewMap.set(`${r.order_id}:${r.medicine_id}:${r.item_index ?? 0}`, r);
@@ -56,6 +65,22 @@ async function enrichOrdersForUser(ordersList, userId) {
   return ordersList.map((orderDoc) => {
     const orderObj = typeof orderDoc.toObject === 'function' ? orderDoc.toObject() : { ...orderDoc };
     const addr = orderObj.delivery_address || {};
+    const partner = orderObj.delivery_boy_id ? deliveryBoyMap.get(String(orderObj.delivery_boy_id)) : null;
+
+    orderObj.delivery_partner = partner
+      ? {
+          _id: partner._id,
+          first_name: partner.first_name || '',
+          last_name: partner.last_name || '',
+          phone: partner.phone || '',
+        }
+      : null;
+
+    // Expose Delivery Security PIN in customer order view only while Out for Delivery and unverified
+    if (orderObj.status !== 'out_for_delivery' || orderObj.is_otp_verified) {
+      delete orderObj.delivery_otp;
+    }
+
     orderObj.customer_details = {
       name:
         baseCustomerDetails.name && baseCustomerDetails.name !== 'Customer'
