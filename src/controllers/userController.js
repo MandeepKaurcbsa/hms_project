@@ -7,7 +7,7 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const nodemailer = require("nodemailer");
 const cloudinary = require("../config/cloudinary");
-const { getUserCouponEligibility } = require("../services/couponService");
+const { getUserCouponEligibility, computeRefer5Milestones } = require("../services/couponService");
 const { sendVerificationOtpEmail } = require("../services/emailService");
 
 function buildReferralCode(userId, firstName = "") {
@@ -75,6 +75,16 @@ exports.registerUser = async (req, res) => {
             });
         }
 
+        const normalizedRefCode = String(referral_code || "").trim().toUpperCase();
+        if (normalizedRefCode) {
+            const validReferrer = await User.findOne({ referral_code: normalizedRefCode }).select("_id").lean();
+            if (!validReferrer) {
+                return res.status(400).json({
+                    message: "Invalid refer code. Please check the code or uncheck the refer code box."
+                });
+            }
+        }
+
         //hash password
         const hashPassword = await bcrypt.hash(password, 10);
 
@@ -92,8 +102,8 @@ exports.registerUser = async (req, res) => {
         });
 
         await ensureUserReferralCode(user);
-        if (referral_code) {
-            const linked = await linkReferralCodeToUser(user, referral_code);
+        if (normalizedRefCode) {
+            const linked = await linkReferralCodeToUser(user, normalizedRefCode);
             if (linked) await user.save();
         }
 
@@ -727,18 +737,18 @@ exports.getMyReferralInfo = async (req, res) => {
         }
         const referralCode = await ensureUserReferralCode(user);
 
-        const referredUsers = await User.find({ referred_by_user_id: String(user._id) })
-            .select("first_name last_name createdAt")
-            .sort({ createdAt: -1 })
-            .lean();
+        const [referredUsers, milestoneInfo, eligibility] = await Promise.all([
+            User.find({ referred_by_user_id: String(user._id) })
+                .select("first_name last_name createdAt")
+                .sort({ createdAt: -1 })
+                .lean(),
+            computeRefer5Milestones(user._id, user),
+            getUserCouponEligibility(user._id),
+        ]);
 
-        const referralCount = Math.max(Number(user.referral_count || 0), referredUsers.length);
+        const referralCount = milestoneInfo.referralCount;
         const currentUsed = Number(user.referral_reward_coupons_used || 0);
-        const expectedTotalRewards = Math.floor(referralCount / 5);
-        const syncedRewardsAvailable = Math.max(
-            Number(user.referral_reward_coupons_available || 0),
-            Math.max(0, expectedTotalRewards - currentUsed)
-        );
+        const syncedRewardsAvailable = milestoneInfo.activeRounds.length;
         if (
             Number(user.referral_count || 0) !== referralCount ||
             Number(user.referral_reward_coupons_available || 0) !== syncedRewardsAvailable
@@ -748,8 +758,8 @@ exports.getMyReferralInfo = async (req, res) => {
             await user.save();
         }
 
-        const mod = referralCount % 5;
-        const friendsNeededForNextReward = 5 - mod;
+        const mod = milestoneInfo.progressInCurrentRound;
+        const friendsNeededForNextReward = milestoneInfo.friendsNeededForNextRound;
 
         res.status(200).json({
             success: true,
@@ -757,11 +767,15 @@ exports.getMyReferralInfo = async (req, res) => {
             referralCount,
             targetPerReward: 5,
             currentCycleCount: mod,
+            currentRoundNumber: milestoneInfo.nextRoundNumber,
             friendsNeededForNextReward,
             rewardsAvailable: syncedRewardsAvailable,
             rewardsUsed: currentUsed,
+            activeRewardExpiresAt: eligibility.referralRewardExpiresAt || null,
             referredByCode: user.referred_by_code || "",
-            referralBonusEligible: Boolean(user.referral_bonus_eligible && !user.referral_bonus_used),
+            referralBonusEligible: Boolean(eligibility.referralBonusEligible),
+            referralBonusCode: eligibility.referralBonusCode || "REF5",
+            referralBonusExpiresAt: eligibility.referralBonusExpiresAt || null,
             referredUsers: referredUsers.map((u) => ({
                 name: `${u.first_name || ""} ${u.last_name ? u.last_name[0] + "." : ""}`.trim() || "MediPulse User",
                 joinedAt: u.createdAt
