@@ -87,6 +87,31 @@ const medicineSchema = new mongoose.Schema({
         type: String,
         enum: ["active", "inactive"],
         default: "active"
+    },
+
+    pharmacist_id: {
+        type: String,
+        ref: "Pharmacist",
+        default: "PHR-010"
+    },
+
+    added_by_name: {
+        type: String,
+        trim: true,
+        default: "Rubina Mandal"
+    },
+
+    added_by_email: {
+        type: String,
+        trim: true,
+        lowercase: true,
+        default: "rubina@gmail.com"
+    },
+
+    pharmacy_name: {
+        type: String,
+        trim: true,
+        default: "Shyam Medical"
     }
 
 }, {

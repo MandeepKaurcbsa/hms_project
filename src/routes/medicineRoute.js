@@ -7,11 +7,21 @@ const authMiddleware = require("../middleware/authMiddleware");
 const adminOnly = require("../middleware/adminMiddleware");
 const upload = require("../middleware/uploadMiddleware");
 
-// Create medicine
+const pharmacistOrAdmin = (req, res, next) => {
+    if (req.user && (req.user.role === "pharmacist" || req.user.role === "admin")) {
+        return next();
+    }
+    return res.status(403).json({
+        success: false,
+        message: "Access denied. Pharmacist or Admin privileges required."
+    });
+};
+
+// Create medicine (Pharmacist Rubina or Admin)
 router.post(
     "/create",
     authMiddleware,
-    adminOnly,
+    pharmacistOrAdmin,
     upload.single("medicine_image"),
     medicineController.createMedicine
 );
@@ -44,7 +54,7 @@ router.get(
 router.put(
     "/:id",
     authMiddleware,
-    adminOnly,
+    pharmacistOrAdmin,
     medicineController.updateMedicine
 );
 
@@ -52,7 +62,7 @@ router.put(
 router.patch(
     "/:id/stock",
     authMiddleware,
-    adminOnly,
+    pharmacistOrAdmin,
     medicineController.updateMedicineStock
 );
 

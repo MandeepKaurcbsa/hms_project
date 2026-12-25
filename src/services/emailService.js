@@ -413,6 +413,144 @@ async function sendAppointmentRefundEmail({ to, userName, doctorName, appointmen
     });
 }
 
+const DELIVERY_REJECTION_GUIDANCE = {
+    'Invalid or unclear Aadhaar card': 'Please make sure your 12-digit Aadhaar number matches your card and upload a bright, glare-free photo where your name, photo, and all 12 digits are clearly visible.',
+    'Applicant is under 18 years of age': 'MediPulse delivery partners must be at least 18 years old as verified by Date of Birth and Aadhaar KYC.',
+    'Minimum 12th Pass qualification not met': 'A minimum 12th Pass (or equivalent/higher) educational qualification is required to onboard with the MediPulse Delivery Fleet.',
+    'Missing or invalid Driving Licence': 'Since you selected motorized vehicle delivery, please submit a valid Driving Licence number along with a clear photo of the front of your licence.',
+    'Unclear or invalid Profile Photo (DP)': 'Please upload a clear, well-lit, front-facing photo (without sunglasses, masks, or blur) so patients and pharmacists can verify your identity.',
+    'Incomplete address or contact details': 'Please enter an active 10-digit Indian mobile number and your complete residential street address, area, city, and PIN code.',
+    'Duplicate or mismatched identity details': 'Your submitted name, date of birth, or Aadhaar details did not match our verification records.',
+    'Vehicle details could not be verified': 'Please double-check your vehicle registration number or choose "Bicycle / On Foot" if you do not operate a motorized vehicle.'
+};
+
+/**
+ * Sends an email when Admin approves a delivery partner registration.
+ */
+async function sendDeliveryPartnerApprovedEmail({ to, partnerName, dpActivated, hasVehicle, vehicleNumber }) {
+    const baseFrontend = (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/+$/, '');
+    const loginUrl = `${baseFrontend}/delivery-auth`;
+
+    const body = `
+<h2 style="margin-top:0;font-size:21px;color:#0f172a;">Welcome to the MediPulse Delivery Fleet! 🎉</h2>
+<p style="font-size:15px;color:#4a5568;line-height:1.7;">Hello <strong>${partnerName}</strong>,</p>
+<p style="font-size:15px;color:#4a5568;line-height:1.7;">
+  Congratulations! Our Admin team has reviewed and <strong style="color:#0d9488;">approved</strong> your delivery partner registration request.
+</p>
+
+<div style="background:#f0fdf4;border:1.5px solid #86efac;border-radius:10px;padding:20px 24px;margin:24px 0;">
+  <p style="margin:0 0 10px;font-size:13px;font-weight:700;color:#15803d;text-transform:uppercase;letter-spacing:1px;">Partner Account Summary</p>
+  <table style="width:100%;border-collapse:collapse;font-size:14px;color:#374151;">
+    <tr><td style="padding:6px 0;color:#6b7280;">Account Status</td><td style="padding:6px 0;"><span style="background:#dcfce7;color:#15803d;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:700;">APPROVED & ACTIVE</span></td></tr>
+    <tr><td style="padding:6px 0;color:#6b7280;">Registered Email</td><td style="padding:6px 0;font-weight:600;">${to}</td></tr>
+    <tr><td style="padding:6px 0;color:#6b7280;">Delivery Mode</td><td style="padding:6px 0;font-weight:600;">${hasVehicle === false ? 'Bicycle / On Foot' : (vehicleNumber || 'Motorized Vehicle')}</td></tr>
+    <tr><td style="padding:6px 0;color:#6b7280;">Profile Photo (DP)</td><td style="padding:6px 0;font-weight:600;color:#0d9488;">${dpActivated ? 'Activated on Partner Dashboard' : 'Standard Partner Avatar'}</td></tr>
+  </table>
+</div>
+
+<p style="font-size:15px;color:#4a5568;line-height:1.7;">
+  You can now sign in to your Delivery Partner Dashboard to view available medicine pickups and complete OTP-verified doorstep deliveries.
+</p>
+
+<div style="text-align:center;margin:28px 0;">
+  <a href="${loginUrl}" style="background-color:#0d9488;color:#ffffff;padding:12px 26px;text-decoration:none;border-radius:8px;font-weight:700;font-size:15px;display:inline-block;">Sign In to Partner Dashboard</a>
+</div>
+
+<p style="font-size:13px;color:#6b7280;margin-bottom:0;">
+  If the button does not work, copy and open: <a href="${loginUrl}" style="color:#0d9488;">${loginUrl}</a>
+</p>`;
+
+    await sendEmail({
+        to,
+        subject: `✅ Delivery Partner Application Approved | ${BRAND_NAME}`,
+        text: `Hello ${partnerName}, your MediPulse Delivery Partner application has been approved! You can now sign in at ${loginUrl}.`,
+        html: baseLayout(body)
+    });
+}
+
+/**
+ * Sends a tailored email explaining the exact Admin rejection reason to the applicant.
+ */
+async function sendDeliveryPartnerRejectedEmail({ to, partnerName, reason }) {
+    const cleanReason = (reason || 'Application did not meet onboarding requirements').trim();
+    const guidance =
+        DELIVERY_REJECTION_GUIDANCE[cleanReason] ||
+        'Please review the reason listed above, update your documents or profile information accordingly, and submit a fresh registration.';
+    const baseFrontend = (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/+$/, '');
+    const registerUrl = `${baseFrontend}/delivery-register`;
+
+    const body = `
+<h2 style="margin-top:0;font-size:20px;color:#dc2626;">Delivery Partner Application Update</h2>
+<p style="font-size:15px;color:#4a5568;line-height:1.7;">Hello <strong>${partnerName}</strong>,</p>
+<p style="font-size:15px;color:#4a5568;line-height:1.7;">
+  Thank you for applying to join the <strong style="color:${BRAND_COLOR};">${BRAND_NAME}</strong> Delivery Fleet. After reviewing your registration details and uploaded documents, our Admin team could not approve your request at this time.
+</p>
+
+<div style="background:#fef2f2;border:1.5px solid #fecaca;border-radius:10px;padding:20px 24px;margin:24px 0;">
+  <p style="margin:0 0 8px;font-size:12px;font-weight:700;color:#dc2626;text-transform:uppercase;letter-spacing:1px;">Reason for Rejection</p>
+  <p style="margin:0 0 12px;font-size:16px;font-weight:700;color:#991b1b;">${cleanReason}</p>
+  <p style="margin:0;font-size:14px;color:#475569;line-height:1.6;"><strong>What to fix:</strong> ${guidance}</p>
+</div>
+
+<p style="font-size:14px;color:#4a5568;line-height:1.6;">
+  You can correct these details and submit a new application or contact MediPulse Admin support if you need help.
+</p>
+
+<div style="text-align:center;margin:26px 0;">
+  <a href="${registerUrl}" style="background-color:#0d9488;color:#ffffff;padding:12px 24px;text-decoration:none;border-radius:8px;font-weight:700;font-size:15px;display:inline-block;">Apply Again with Updated Details</a>
+</div>
+
+<p style="font-size:13px;color:#6b7280;margin-bottom:0;">
+  Regards, — <strong style="color:${BRAND_COLOR};">${BRAND_NAME} Onboarding Team</strong>
+</p>`;
+
+    await sendEmail({
+        to,
+        subject: `Delivery Partner Application Status: ${cleanReason} | ${BRAND_NAME}`,
+        text: `Hello ${partnerName}, your MediPulse Delivery Partner application was not approved. Reason: ${cleanReason}. ${guidance}`,
+        html: baseLayout(body)
+    });
+}
+
+/**
+ * Sends an email notification to the customer when Pharmacist approves their Return UPI money refund.
+ */
+async function sendReturnUpiRefundEmail({ to, userName, orderId, medicineName, quantity, refundAmount, upiId, reason }) {
+    const shortOrderId = `#${String(orderId || '').slice(-8).toUpperCase()}`;
+    const body = `
+<h2 style="margin-top:0;font-size:21px;color:#0d9488;">Money Refunded Successfully! 💰</h2>
+<p style="font-size:15px;color:#4a5568;line-height:1.7;">Hello <strong>${userName}</strong>,</p>
+<p style="font-size:15px;color:#4a5568;line-height:1.7;">
+  Your return request for Order <strong>${shortOrderId}</strong> has been verified by our Pharmacist and your money refund of <strong style="color:#0d9488;">₹${refundAmount}</strong> has been processed via UPI.
+</p>
+
+<div style="background:#f0fdf4;border:1.5px solid #86efac;border-radius:10px;padding:20px 24px;margin:24px 0;">
+  <p style="margin:0 0 10px;font-size:13px;font-weight:700;color:#15803d;text-transform:uppercase;letter-spacing:1px;">UPI Refund Receipt</p>
+  <table style="width:100%;border-collapse:collapse;font-size:14px;color:#374151;">
+    <tr><td style="padding:6px 0;color:#6b7280;">Order ID</td><td style="padding:6px 0;font-weight:600;">${shortOrderId}</td></tr>
+    <tr><td style="padding:6px 0;color:#6b7280;">Returned Item</td><td style="padding:6px 0;font-weight:600;">${medicineName} (×${quantity || 1})</td></tr>
+    ${reason ? `<tr><td style="padding:6px 0;color:#6b7280;">Return Reason</td><td style="padding:6px 0;font-weight:500;">${reason}</td></tr>` : ''}
+    <tr><td style="padding:6px 0;color:#6b7280;">Credited UPI ID</td><td style="padding:6px 0;font-weight:700;color:#0f172a;">${upiId}</td></tr>
+    <tr><td style="padding:6px 0;color:#6b7280;">Refund Amount</td><td style="padding:6px 0;font-weight:800;color:#16a34a;font-size:16px;">₹${refundAmount}</td></tr>
+    <tr><td style="padding:6px 0;color:#6b7280;">Refund Status</td><td style="padding:6px 0;"><span style="background:#dcfce7;color:#15803d;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:700;">REFUNDED TO UPI</span></td></tr>
+  </table>
+</div>
+
+<p style="font-size:14px;color:#6b7280;line-height:1.6;">
+  The refunded amount is credited to your UPI account (<strong>${upiId}</strong>). You can also check the status in your MediPulse <strong>My Orders</strong> section.
+</p>
+<p style="font-size:14px;color:#6b7280;margin-top:0;">
+  Thank you for choosing <strong style="color:${BRAND_COLOR};">${BRAND_NAME}</strong>.
+</p>`;
+
+    await sendEmail({
+        to,
+        subject: `💰 Money Refunded: ₹${refundAmount} via UPI (${shortOrderId}) | ${BRAND_NAME}`,
+        text: `Hello ${userName}, your return refund of Rs.${refundAmount} for ${medicineName} (${shortOrderId}) has been credited to UPI ID ${upiId}.`,
+        html: baseLayout(body)
+    });
+}
+
 module.exports = {
     sendEmail,
     sendVerificationOtpEmail,
@@ -421,6 +559,9 @@ module.exports = {
     sendAppointmentRejectedEmail,
     sendDeliveryOtpEmail,
     sendDoctorPaymentReceivedEmail,
-    sendAppointmentRefundEmail
+    sendAppointmentRefundEmail,
+    sendDeliveryPartnerApprovedEmail,
+    sendDeliveryPartnerRejectedEmail,
+    sendReturnUpiRefundEmail
 };
 
